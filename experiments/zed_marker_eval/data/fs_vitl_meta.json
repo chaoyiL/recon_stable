@@ -1,0 +1,21 @@
+{
+  "tag": "vitl",
+  "ckpt": "model_best_bp2.pth",
+  "vit_size": "vitl",
+  "calibration_source": "assets/stereo_calibration.json",
+  "input_hw": [
+    621,
+    1104
+  ],
+  "full_hw": [
+    1242,
+    2208
+  ],
+  "scale": 0.5,
+  "hiera": false,
+  "valid_iters": 32,
+  "max_disp": 416,
+  "inference_time_s": 4.507733417674899,
+  "valid_fraction": 0.8654435488576163,
+  "median_depth_mm": 936.5891723632812
+}

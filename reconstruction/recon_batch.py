@@ -1,14 +1,10 @@
-"""Reconstruct one image with all five normal models into one batch per output kind."""
+"""Reconstruct one image with an explicitly selected model/grid, for batch experiments."""
 from __future__ import annotations
 
-import argparse
 from pathlib import Path
 
-from reconstruction.local_recon import (
-    LocalReconstructionResult, default_reconstruction_output, save_reconstruction_result,
-)
-from reconstruction.pipeline import DEFAULT_CONFIG_PATH, reconstruct_image
-from reconstruction.recon import PREVIEW_DIRECTORY, add_reconstruction_arguments
+from reconstruction.local_recon import LocalReconstructionResult, save_reconstruction_result
+from reconstruction.pipeline import reconstruct_image
 from utils.calibration_store import METHODS, CalibrationArtifacts, lut_directory, resolve_artifacts
 from utils.config import load_config
 from utils.normal_models import load_normal_model
@@ -93,69 +89,3 @@ def reconstruct_with_calibration(
     )
     save_reconstruction_result(result, result_output, preview_output=preview_output, show=show)
     return result, result_output
-
-
-def reconstruct_batch(
-    image_path: str | Path,
-    config_path: str | Path = DEFAULT_CONFIG_PATH,
-    *,
-    reference_image: str | None = None,
-    output_dir: str | Path | None = None,
-    show: bool = False,
-    lsmr_atol: float | None = None,
-    lsmr_btol: float | None = None,
-    lsmr_max_iterations: int | None = None,
-) -> dict[str, Path]:
-    """Save one NPZ and one PNG per method, using the same pipeline as recon.
-
-    Defaults use reconstruction.output_dir/pc/<image>_batch and the existing
-    preview root's <image>_batch. An explicit output_dir replaces the NPZ batch
-    directory. Existing files of the same name are replaced, matching recon.
-    """
-    image_path = Path(image_path).expanduser().resolve()
-    config_path = Path(config_path).expanduser().resolve()
-    config = load_config(config_path)
-    raw = config.get('reconstruction')
-    if not isinstance(raw, dict):
-        raise ValueError('config.yaml 缺少 reconstruction 配置段')
-    batch_name = f'{image_path.stem}_batch'
-    pc_directory = (Path(output_dir).expanduser().resolve() if output_dir is not None else
-                    default_reconstruction_output(config_path, raw.get('output_dir'), batch_name))
-    pics_directory = PREVIEW_DIRECTORY / batch_name
-    for directory in (pc_directory, pics_directory):
-        if directory.exists() and not directory.is_dir():
-            raise NotADirectoryError(directory)
-    calibrations = load_batch_calibrations(config_path)
-    protected = {image_path, _reference_path(config_path, raw, reference_image), config_path}
-    for artifacts in calibrations.values():
-        protected.add(artifacts.model_file.resolve())
-        if artifacts.grid_file is not None:
-            protected.add(artifacts.grid_file.resolve())
-    outputs = {method: pc_directory / f'{method}.npz' for method in METHODS}
-    previews = {method: pics_directory / f'{method}.png' for method in METHODS}
-    _validate_outputs((*outputs.values(), *previews.values()), protected)
-
-    for method, artifacts in calibrations.items():
-        print(f'{image_path.name} / {method}: reconstruct', flush=True)
-        reconstruct_with_calibration(
-            image_path, config_path, artifacts, output=outputs[method],
-            preview_output=previews[method], reference_image=reference_image, show=show,
-            lsmr_atol=lsmr_atol, lsmr_btol=lsmr_btol, lsmr_max_iterations=lsmr_max_iterations,
-        )
-    return outputs
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description='单张图片使用五种 LUT 分别重建并保存为同一批次')
-    add_reconstruction_arguments(parser)
-    parser.add_argument('--output', help='批次 NPZ 目录；默认 reconstruction.output_dir/pc/<图片名>_batch')
-    args = parser.parse_args()
-    reconstruct_batch(
-        args.image, args.config, reference_image=args.reference_image, output_dir=args.output,
-        show=args.show, lsmr_atol=args.lsmr_atol, lsmr_btol=args.lsmr_btol,
-        lsmr_max_iterations=args.lsmr_max_iterations,
-    )
-
-
-if __name__ == '__main__':
-    main()

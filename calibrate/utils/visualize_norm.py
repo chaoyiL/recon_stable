@@ -10,7 +10,8 @@ from matplotlib import colormaps
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 
-from utils.color_difference import signed_difference_preview
+from utils.color_difference import (RAW_RESIDUAL_ALIGNMENT, RGB_RESIDUAL_ALIGNMENT_KEY,
+                                    signed_difference_preview)
 from utils.normal_mapping import NormalCalibration, find_ambiguous_color_pairs, lookup_slopes_raw
 from utils.normal_models import load_normal_model
 from utils.surface_geometry import local_slopes_to_normals
@@ -36,6 +37,9 @@ def _check_declarations(data, calibration, keys=DECLARATIONS):
         transfer = str(data['rgb_transfer_function']) if 'rgb_transfer_function' in data else None
         if transfer != calibration.metadata.get('rgb_transfer_function'):
             raise ValueError('Visualization input/LUT rgb_transfer_function mismatch')
+        alignment = str(data.get(RGB_RESIDUAL_ALIGNMENT_KEY, RAW_RESIDUAL_ALIGNMENT))
+        if alignment != calibration.metadata.get(RGB_RESIDUAL_ALIGNMENT_KEY, RAW_RESIDUAL_ALIGNMENT):
+            raise ValueError('Visualization input/LUT rgb_residual_alignment mismatch')
 
 
 def _load_samples(path, calibration):

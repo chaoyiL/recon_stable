@@ -13,6 +13,7 @@ dependencies = [
     "pyserial>=3.5",
     "pyyaml>=6.0.3",
     "scipy>=1.15.0",
+    "threadpoolctl>=3.8.0",
 ]
 
 [build-system]
@@ -29,27 +30,26 @@ packages = [
     "hardware",
     "experiments",
     "experiments.lut_quality",
+    "experiments.rgb2normal",
     "experiments.indentation_analysis",
+    "experiments.trajectory",
     "optical_learning",
-    "optical_learning.generation_02",
     "optical_anno",
-    "optical_anno.generation_01",
-    "optical_anno.generation_02",
-    "optical_anno.generation_03",
+    "optical_anno_precise",
 ]
 py-modules = ["capture"]
 
 [tool.setuptools.package-data]
-"reconstruction.surface_reconstruction" = ["config.json", "data/*.npz", "data/*.csv"]
+"reconstruction.surface_reconstruction" = ["config.json", "data/*.npz", "data/*.csv", "*.c"]
+"utils" = ["*.cu"]
 
 [project.scripts]
 capture = "capture:main"
 calibrate-camera = "calibrate.calibrate_camera:main"
+calibrate-stereo = "calibrate.calibrate_stereo:main"
 get-surface = "reconstruction.get_surface:main"
 calibrate-norm = "calibrate.calibrate_norm:main"
 draw-contact-area = "calibrate.draw_contact_area:main"
+optical-train = "optical_learning.train:main"
 recon = "reconstruction.recon:main"
-recon-batch = "reconstruction.recon_batch:main"
-local-recon = "reconstruction.local_recon:local_main"
-recon-local = "reconstruction.local_recon:local_main"
 lut-quality = "experiments.lut_quality.runner:main"

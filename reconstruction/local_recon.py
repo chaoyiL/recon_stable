@@ -5,27 +5,26 @@
 """
 from __future__ import annotations
 
-import argparse
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-import cv2
 import numpy as np
-from scipy.sparse import coo_matrix
-from scipy.sparse.linalg import lsmr
-from utils.color_difference import (CAMERA_RGB_TRANSFER_FUNCTION,
-                                    require_camera_rgb_transfer, signed_color_difference)
+from utils.color_difference import (
+    CAMERA_RGB_TRANSFER_FUNCTION,
+    RGB_RESIDUAL_ALIGNMENT_KEY,
+    require_camera_rgb_transfer,
+    residual_alignment,
+    signed_color_difference,
+)
 from utils.calibration_store import resolve_artifacts
-from utils.config import load_config, load_contact_surface_offset_mm
+from utils.config import load_config
 from utils.color_protection import resolve_zero_color_radii, signed_color_protection_factors
 from utils.image_io import cached_linear_rgb
 
 
-from utils.normal_models import load_normal_model, predict_normal_model
+from utils.normal_models import predict_normal_model
 from utils.surface_curvature import SurfaceCurvature
-from utils.surface_geometry import compute_surface_geometry as _surface_geometry
-from utils.surface_geometry import local_slopes_to_normals
 from utils.surface_domain import DOMAIN_KIND
 
 
@@ -56,8 +55,18 @@ class LocalReconstructionResult:
     overall_curvature: SurfaceCurvature | None = None
     st: np.ndarray | None = None
     coordinate_chart_id: str | None = None
+    rgb_residual_alignment: str | None = None
 
-    def save(self,path: str | Path) -> Path:
+    @classmethod
+    def from_device_fields(cls, fields: dict[str, Any], **metadata) -> LocalReconstructionResult:
+        if not fields.pop('has_photometric_equations'):
+            raise ValueError('局部重建没有有效内部颜色方程')
+        fields['solver_istop'] = int(fields['solver_istop'])
+        fields['solver_iterations'] = int(fields['solver_iterations'])
+        fields['solver_residual_norm'] = float(fields['solver_residual_norm'])
+        return cls(**fields, **metadata)
+
+    def save(self,path: str | Path, *, compressed: bool = True) -> Path:
         output=Path(path).expanduser()
         output.parent.mkdir(parents=True,exist_ok=True)
         temporary=output.with_suffix(output.suffix+".tmp")
@@ -99,8 +108,11 @@ class LocalReconstructionResult:
             values["st"] = self.st
         if self.coordinate_chart_id is not None:
             values["coordinate_chart_id"] = np.asarray(self.coordinate_chart_id)
+        if self.rgb_residual_alignment is not None:
+            values[RGB_RESIDUAL_ALIGNMENT_KEY] = np.asarray(self.rgb_residual_alignment)
+        save_npz = np.savez_compressed if compressed else np.savez
         with temporary.open("wb") as stream:
-            np.savez_compressed(stream,**values)
+            save_npz(stream,**values)
         temporary.replace(output)
         return output
 
@@ -120,6 +132,8 @@ class LocalReconstructionSettings:
     displacement_zero_lambda_per_mm2: float
     zero_color_negative_inner_radius: float | None = None
     zero_color_negative_outer_radius: float | None = None
+    screened_poisson_lambda_per_mm2: float = 0.0
+    linear_solver: str = 'lsmr'
 
 
 @dataclass(frozen=True)
@@ -151,14 +165,14 @@ class NoContactConstraintSettings:
     minimum_channel_scale: float
     trusted_score_threshold: float
     contact_guard_score_threshold: float
-    contact_guard_radius_pixels: int
-    surface_edge_margin_pixels: int
+    contact_guard_radius_mm: float
+    surface_edge_margin_mm: float
     slope_confidence: float
     displacement_zero_lambda_per_mm2: float
 
 
 def parse_no_contact_constraints(config: object) -> NoContactConstraintSettings:
-    """解析可信无接触门控和绝对零位移软约束。"""
+    """解析可信无接触门控和绝对零位移软约束（边界与保护带以物理 mm 指定）。"""
     if not isinstance(config,dict):
         raise ValueError("local_reconstruction 必须是映射")
     raw=config.get("no_contact_constraints",{})
@@ -170,7 +184,7 @@ def parse_no_contact_constraints(config: object) -> NoContactConstraintSettings:
     fields={
         "enabled","minimum_startup_valid_fraction","minimum_channel_scale",
         "trusted_score_threshold","contact_guard_score_threshold",
-        "contact_guard_radius_pixels","surface_edge_margin_pixels",
+        "contact_guard_radius_mm","surface_edge_margin_mm",
         "slope_confidence","displacement_zero_lambda_per_mm2",
     }
     unknown=set(raw)-fields
@@ -183,19 +197,22 @@ def parse_no_contact_constraints(config: object) -> NoContactConstraintSettings:
     minimum_scale=float(raw.get("minimum_channel_scale",.005))
     trusted=float(raw.get("trusted_score_threshold",2.5))
     guard=float(raw.get("contact_guard_score_threshold",5.))
-    guard_radius=raw.get("contact_guard_radius_pixels",20)
-    edge_margin=raw.get("surface_edge_margin_pixels",4)
+    guard_radius_raw=raw.get("contact_guard_radius_mm",2.0)
+    edge_margin_raw=raw.get("surface_edge_margin_mm",1.0)
+    if isinstance(guard_radius_raw,bool) or isinstance(edge_margin_raw,bool):
+        raise ValueError("no_contact_constraints 物理距离参数必须为非负实数")
+    guard_radius=float(guard_radius_raw)
+    edge_margin=float(edge_margin_raw)
     slope_confidence=float(raw.get("slope_confidence",1.))
-    zero_lambda=float(raw.get("displacement_zero_lambda_per_mm2",.25))
+    zero_lambda=float(raw.get("displacement_zero_lambda_per_mm2",0.25))
     if not isinstance(enabled,bool) \
             or not 0<minimum_fraction<=1 or minimum_scale<=0 \
             or trusted<=0 or guard<=trusted \
-            or not isinstance(guard_radius,int) or isinstance(guard_radius,bool) \
-            or guard_radius<0 \
-            or not isinstance(edge_margin,int) or isinstance(edge_margin,bool) \
-            or edge_margin<0 or not 0<slope_confidence<=1 or zero_lambda<0 \
+            or guard_radius<0 or edge_margin<0 \
+            or not 0<slope_confidence<=1 or zero_lambda<0 \
             or not np.isfinite([
                 minimum_fraction,minimum_scale,trusted,guard,
+                guard_radius,edge_margin,
                 slope_confidence,zero_lambda]).all():
         raise ValueError("no_contact_constraints 参数无效")
     return NoContactConstraintSettings(
@@ -204,8 +221,8 @@ def parse_no_contact_constraints(config: object) -> NoContactConstraintSettings:
         minimum_channel_scale=minimum_scale,
         trusted_score_threshold=trusted,
         contact_guard_score_threshold=guard,
-        contact_guard_radius_pixels=guard_radius,
-        surface_edge_margin_pixels=edge_margin,
+        contact_guard_radius_mm=guard_radius,
+        surface_edge_margin_mm=edge_margin,
         slope_confidence=slope_confidence,
         displacement_zero_lambda_per_mm2=zero_lambda)
 
@@ -251,34 +268,61 @@ def classify_trusted_no_contact(
     *,
     trusted_score_threshold: float,
     contact_guard_score_threshold: float,
-    contact_guard_radius_pixels: int = 0,
-    surface_edge_margin_pixels: int = 0,
+    contact_guard_radius_mm: float = 0.0,
+    surface_edge_margin_mm: float = 0.0,
+    grid_spacing_mm: tuple[float, float] | None = None,
+    xyz: np.ndarray | None = None,
+    boundary_valid_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray,np.ndarray]:
-    """以无接触统计分数和强接触邻域保护生成保守可信无接触掩膜。"""
+    """以无接触统计分数和物理距离（mm）接触保护带生成保守可信无接触掩膜。
+
+    ``color_residual`` 为 HxWx3 线性 RGB 残差，``valid_mask`` 为 HxW 光度有效域。
+    正的 ``contact_guard_radius_mm`` 或 ``surface_edge_margin_mm`` 使用三维曲面
+    网格物理步长（由 ``grid_spacing_mm`` 或 ``xyz`` 估计）按各向同性欧氏毫米距离
+    执行圆形膨胀与边界收缩，与材料网格分辨率解耦。提供 ``boundary_valid_mask``
+    （通常为几何有效域）时，外边界收缩仅作用于该几何轮廓，避免在内部 marker 孔周边
+    重复腐蚀。
+    """
+    from scipy.ndimage import distance_transform_edt
+    from utils.surface_geometry import estimate_grid_spacing_mm
+
     colors=np.asarray(color_residual,np.float32)
     valid=np.asarray(valid_mask,np.bool_)
     if colors.shape!=model.center.shape or valid.shape!=colors.shape[:2] \
             or trusted_score_threshold<=0 \
             or contact_guard_score_threshold<=trusted_score_threshold \
-            or contact_guard_radius_pixels<0 or surface_edge_margin_pixels<0:
+            or not np.isfinite(contact_guard_radius_mm) or contact_guard_radius_mm<0 \
+            or not np.isfinite(surface_edge_margin_mm) or surface_edge_margin_mm<0:
         raise ValueError("无接触分类输入尺寸或阈值无效")
+    boundary=None
+    if boundary_valid_mask is not None:
+        boundary=np.asarray(boundary_valid_mask,np.bool_)
+        if boundary.shape!=valid.shape:
+            raise ValueError("boundary_valid_mask 尺寸与 valid_mask 不一致")
+    spacing=None
+    if contact_guard_radius_mm>0 or surface_edge_margin_mm>0:
+        if grid_spacing_mm is not None:
+            row_step,col_step=float(grid_spacing_mm[0]),float(grid_spacing_mm[1])
+            if not (np.isfinite(row_step) and np.isfinite(col_step) and row_step>0 and col_step>0):
+                raise ValueError("grid_spacing_mm 必须为正有限二元组")
+            spacing=(row_step,col_step)
+        elif xyz is not None:
+            spacing=estimate_grid_spacing_mm(xyz,valid if boundary is None else boundary)
+        else:
+            raise ValueError("启用毫米级边界或保护带时必须提供 grid_spacing_mm 或 xyz")
     score=np.sqrt(np.sum(
         ((colors-model.center)/model.channel_scale)**2,axis=-1))
     input_valid=valid&np.isfinite(score)
     usable=input_valid&model.valid_mask
-    if surface_edge_margin_pixels:
-        radius=surface_edge_margin_pixels
-        kernel=np.ones((2*radius+1,2*radius+1),np.uint8)
-        usable=cv2.erode(
-            usable.astype(np.uint8),kernel,iterations=1,
-            borderType=cv2.BORDER_CONSTANT,borderValue=0)>0
+    if surface_edge_margin_mm>0 and usable.any():
+        edge_source=usable if boundary is None else boundary
+        padded=np.pad(edge_source,1,constant_values=False)
+        edge_dist=distance_transform_edt(padded,sampling=spacing)[1:-1,1:-1]
+        usable=usable&(edge_dist>(float(surface_edge_margin_mm)+1e-12))
     guarded=input_valid&(score>=contact_guard_score_threshold)
-    if contact_guard_radius_pixels:
-        radius=contact_guard_radius_pixels
-        kernel=np.ones((2*radius+1,2*radius+1),np.uint8)
-        guarded=cv2.dilate(
-            guarded.astype(np.uint8),kernel,iterations=1,
-            borderType=cv2.BORDER_CONSTANT,borderValue=0)>0
+    if contact_guard_radius_mm>0 and guarded.any():
+        guard_dist=distance_transform_edt(~guarded,sampling=spacing)
+        guarded=guard_dist<=(float(contact_guard_radius_mm)+1e-12)
     trusted=usable&(score<=trusted_score_threshold)&~guarded
     return trusted,np.where(input_valid,score,0).astype(np.float32)
 
@@ -383,6 +427,14 @@ def load_local_reconstruction_settings(
         raise ValueError("local_reconstruction 的 LSMR 参数无效")
     zero_inner,zero_outer,negative_inner,negative_outer=parse_zero_color_protection(raw)
     no_contact=parse_no_contact_constraints(raw)
+    screened_raw=raw.get("screened_poisson_lambda_per_mm2",0.0)
+    if isinstance(screened_raw,bool) or not isinstance(screened_raw,(int,float,np.number)) \
+            or not np.isfinite(float(screened_raw)) or float(screened_raw)<0:
+        raise ValueError("local_reconstruction.screened_poisson_lambda_per_mm2 必须为非负有限实数")
+    screened_lambda=float(screened_raw)
+    linear_solver = raw.get('linear_solver', 'lsmr')
+    if linear_solver not in ('lsmr', 'spectral_pcg'):
+        raise ValueError(f'未知局部线性求解器: {linear_solver}')
     return LocalReconstructionSettings(
         input_file=input_file,calibration_file=calibration_file,
         output_file=output_file,lsmr_atol=atol,lsmr_btol=btol,
@@ -394,7 +446,8 @@ def load_local_reconstruction_settings(
         no_contact_constraints_enabled=no_contact.enabled,
         trusted_no_contact_confidence=no_contact.slope_confidence,
         displacement_zero_lambda_per_mm2=(
-            no_contact.displacement_zero_lambda_per_mm2))
+            no_contact.displacement_zero_lambda_per_mm2),
+        screened_poisson_lambda_per_mm2=screened_lambda, linear_solver=linear_solver)
 
 
 def sample_full_resolution_residual(
@@ -500,37 +553,6 @@ def lookup_slopes(
     return evidence.slopes, evidence.variance, evidence.confidence
 
 
-def _fill_boundary_normals(points,valid,boundary,normals):
-    """Use valid one-sided tangents where boundary central differences are absent."""
-    result=np.asarray(normals,np.float64).copy()
-    length=np.linalg.norm(result,axis=-1)
-    missing=boundary&(~np.isfinite(length)|(length<=1e-12))
-    result[missing]=0
-    rows,columns=valid.shape
-    for i,j in np.argwhere(missing):
-        tangents=[]
-        for di,dj in ((0,1),(1,0)):
-            before=(i-di,j-dj)
-            after=(i+di,j+dj)
-            has_before=(0<=before[0]<rows and 0<=before[1]<columns and valid[before])
-            has_after=(0<=after[0]<rows and 0<=after[1]<columns and valid[after])
-            if has_before and has_after:
-                tangents.append(points[after]-points[before])
-            elif has_after:
-                tangents.append(points[after]-points[i,j])
-            elif has_before:
-                tangents.append(points[i,j]-points[before])
-            else:
-                break
-        if len(tangents)==2:
-            cross=np.cross(tangents[0],tangents[1])
-            norm=np.linalg.norm(cross)
-            scale=np.linalg.norm(tangents[0])*np.linalg.norm(tangents[1])
-            if np.isfinite(norm) and np.isfinite(scale) and norm>1e-12*scale:
-                result[i,j]=cross/norm
-    return result
-
-
 def reconstruct_local_surface(
     xyz: np.ndarray,
     color_residual_grid: np.ndarray,
@@ -547,206 +569,73 @@ def reconstruct_local_surface(
     trusted_no_contact_mask: np.ndarray | None = None,
     trusted_no_contact_confidence: float = 1.,
     displacement_zero_lambda_per_mm2: float = 0.,
+    screened_poisson_lambda_per_mm2: float = 0.,
     lsmr_atol: float = 1e-7,
     lsmr_btol: float = 1e-7,
     lsmr_max_iterations: int | None = None,
+    linear_solver: str = 'lsmr',
 ) -> LocalReconstructionResult:
-    """以等权颜色方程求解法向局部位移；置信度仅供输出和诊断。"""
-    points=np.asarray(xyz,np.float64)
-    colors=np.asarray(color_residual_grid,np.float32)
-    if colors.shape!=points.shape:
+    """在 GPU 上从材料网格色差求法向位移，输出主机端数组。"""
+    import jax
+
+    from utils.jax_device import enable_x64, require_gpu_device
+    from utils.jax_optical_reconstruction import normal_model_parameters, reconstruct_residual_grid_jax
+
+    points = np.asarray(xyz, np.float64)
+    colors = np.asarray(color_residual_grid, np.float32)
+    if points.ndim != 3 or points.shape[-1] != 3 or colors.shape != points.shape:
         raise ValueError("color_residual_grid 必须与 xyz 同为 rows x columns x 3")
-    valid=np.all(np.isfinite(points),axis=-1)
+    valid = np.isfinite(points).all(axis=-1)
     if valid_mask is not None:
-        supplied=np.asarray(valid_mask,dtype=np.bool_)
-        if supplied.shape!=points.shape[:2]:
+        supplied = np.asarray(valid_mask, bool)
+        if supplied.shape != valid.shape:
             raise ValueError("valid_mask 尺寸必须与 xyz 前两维一致")
         valid &= supplied
     if geometry_valid_mask is not None:
-        supplied=np.asarray(geometry_valid_mask,bool)
+        supplied = np.asarray(geometry_valid_mask, bool)
         if supplied.shape != valid.shape:
             raise ValueError("geometry_valid_mask shape mismatch")
         valid &= supplied
-    photo=valid & np.isfinite(colors).all(axis=-1)
+    photo = valid & np.isfinite(colors).all(axis=-1)
     if photometric_valid_mask is not None:
-        supplied=np.asarray(photometric_valid_mask,bool)
+        supplied = np.asarray(photometric_valid_mask, bool)
         if supplied.shape != valid.shape:
             raise ValueError("photometric_valid_mask shape mismatch")
         photo &= supplied
     if not photo.any():
         raise ValueError("局部重建没有有效颜色方程")
     if trusted_no_contact_mask is None:
-        trusted_no_contact=np.zeros(points.shape[:2],np.bool_)
+        trusted_no_contact = np.zeros_like(photo)
     else:
-        trusted_no_contact=np.asarray(trusted_no_contact_mask,np.bool_)
-        if trusted_no_contact.shape!=points.shape[:2]:
+        trusted_no_contact = np.asarray(trusted_no_contact_mask, bool)
+        if trusted_no_contact.shape != valid.shape:
             raise ValueError("trusted_no_contact_mask 尺寸与 xyz 前两维不一致")
         trusted_no_contact = trusted_no_contact & photo
-    if not np.isfinite(displacement_zero_lambda_per_mm2) \
-            or displacement_zero_lambda_per_mm2<0:
+    if not np.isfinite(displacement_zero_lambda_per_mm2) or displacement_zero_lambda_per_mm2 < 0:
         raise ValueError("displacement_zero_lambda_per_mm2 必须为非负有限数")
-    geometry=_surface_geometry(points,valid)
-    tensor=geometry['curvature_tensor']
-    curvature_per_mm=np.stack((tensor[...,0,0],tensor[...,0,1],tensor[...,1,1]),axis=-1)
-    evidence=_lookup_slope_evidence(
-        colors,calibration,photo,st=st,curvature_per_mm=curvature_per_mm,
-        curvature_valid_mask=geometry['valid'],
-        zero_color_inner_radius=zero_color_inner_radius,
-        zero_color_outer_radius=zero_color_outer_radius,
-        zero_color_negative_inner_radius=zero_color_negative_inner_radius,
-        zero_color_negative_outer_radius=zero_color_negative_outer_radius,
-        trusted_no_contact_mask=trusted_no_contact,
-        trusted_no_contact_confidence=trusted_no_contact_confidence)
-    slopes=evidence.slopes
-    # Fix the geometric boundary and its immediate interior neighbour. Their
-    # equal zero displacements enforce a zero one-sided boundary slope; color
-    # holes do not participate in constructing this fixed ring.
-    unknown_mask=cv2.erode(
-        geometry["interior"].astype(np.uint8),np.ones((3,3),np.uint8),iterations=1,
-        borderType=cv2.BORDER_CONSTANT,borderValue=0)>0
-    boundary_mask=valid&~unknown_mask
-    slopes[boundary_mask]=0
-    equation_mask=geometry["valid"]&evidence.equation_valid&unknown_mask
-    unknown_index=np.full(points.shape[:2],-1,np.int32)
-    unknown_index[unknown_mask]=np.arange(np.count_nonzero(unknown_mask),dtype=np.int32)
-    if not np.any(equation_mask & unknown_mask):
-        raise ValueError("局部重建没有有效内部颜色方程")
-    frame=geometry["frame"]
-    tangent=np.einsum("...ca,...a->...c",frame,slopes,optimize=True)
-    jacobian=geometry["jacobian"]
-    g_inverse=geometry["metric_inverse"]
-    second=geometry["second"]
-    parameter=np.einsum(
-        "...ab,...cb,...c->...a",g_inverse,jacobian,tangent,optimize=True)
-    shape_parameter=np.einsum(
-        "...ab,...b->...a",second,parameter,optimize=True)
-    curvature=np.einsum(
-        "...ca,...ab,...b->...c",jacobian,g_inverse,shape_parameter,
-        optimize=True)
-    gamma=np.einsum("...ca,...c->...a",frame,curvature,optimize=True)
-    k_matrix=geometry["k"]
-
-    matrix_rows=[]; matrix_columns=[]; matrix_values=[]; targets=[]
-    row_number=0
-    rows,columns=points.shape[:2]
-    for i,j in np.argwhere(equation_mask):
-        center=unknown_index[i,j]
-        if center<0:
-            continue
-        for component in range(2):
-            entries=((i,j,float(gamma[i,j,component])),
-                     (i,j+1,float(.5*k_matrix[i,j,component,0])),
-                     (i,j-1,float(-.5*k_matrix[i,j,component,0])),
-                     (i+1,j,float(.5*k_matrix[i,j,component,1])),
-                     (i-1,j,float(-.5*k_matrix[i,j,component,1])))
-            for ni,nj,value in entries:
-                index=unknown_index[ni,nj]
-                if index>=0 and value!=0:
-                    matrix_rows.append(row_number)
-                    matrix_columns.append(int(index))
-                    matrix_values.append(value)
-            targets.append(float(slopes[i,j,component]))
-            row_number+=1
-    if row_number==0:
-        raise ValueError("局部重建没有可用的颜色方程")
-    # Missing color/model evidence leaves displacement unknown, linked to its neighbours.
-    for i,j in np.argwhere(unknown_mask & ~evidence.equation_valid):
-        neighbours=[(ni,nj) for ni,nj in ((i-1,j),(i+1,j),(i,j-1),(i,j+1)) if valid[ni,nj]]
-        if not neighbours:
-            continue
-        distances2=np.asarray([np.sum((points[ni,nj]-points[i,j])**2) for ni,nj in neighbours])
-        weights=1/np.maximum(distances2,1e-12)
-        weights/=weights.sum()
-        h=np.sqrt(np.mean(distances2))
-        if h <= 1e-12:
-            continue
-        matrix_rows.append(row_number)
-        matrix_columns.append(int(unknown_index[i,j]))
-        matrix_values.append(1/h)
-        for (ni,nj),weight in zip(neighbours,weights):
-            index=unknown_index[ni,nj]
-            if index>=0:
-                matrix_rows.append(row_number)
-                matrix_columns.append(int(index))
-                matrix_values.append(float(-weight/h))
-        targets.append(0.)
-        row_number+=1
-    # Dprior0：可信无接触点只增加 lambda 控制的软 d=0 行。它不改变未知量域，
-    # 因而不会把统计掩膜的方形形态硬刻进曲面。
-    if displacement_zero_lambda_per_mm2>0:
-        prior_scale=float(np.sqrt(displacement_zero_lambda_per_mm2))
-        for i,j in np.argwhere(trusted_no_contact&unknown_mask):
-            matrix_rows.append(row_number)
-            matrix_columns.append(int(unknown_index[i,j]))
-            matrix_values.append(prior_scale)
-            targets.append(0.)
-            row_number+=1
-    # 中心差分在规则网格上存在四个奇偶子格常量零空间。连续问题的零 Dirichlet
-    # 边界本应消除它们，但若边界点直接从未知量中删去，离散矩阵仍会保留这些
-    # 棋盘格自由度。对四个子格分别用最靠近左上边界的 2x2 同奇偶点外推 d(0,0)=0；
-    # 这只是离散 Dirichlet 闭合，不是平滑或拉普拉斯正则项。
-    grid_i,grid_j=np.indices(points.shape[:2])
-    for parity_i in (0,1):
-        for parity_j in (0,1):
-            submask=(unknown_mask&(grid_i%2==parity_i)&(grid_j%2==parity_j))
-            coordinates=np.argwhere(submask)
-            if coordinates.size==0:
-                continue
-            unique_i=np.unique(coordinates[:,0]); unique_j=np.unique(coordinates[:,1])
-            added=False
-            if unique_i.size>=2 and unique_j.size>=2:
-                i0,i1=unique_i[:2]; j0,j1=unique_j[:2]
-                corners=((i0,j0),(i0,j1),(i1,j0),(i1,j1))
-                if all(unknown_index[i,j]>=0 for i,j in corners):
-                    wi=np.asarray([i1,-i0],np.float64)/(i1-i0)
-                    wj=np.asarray([j1,-j0],np.float64)/(j1-j0)
-                    for ai,i in enumerate((i0,i1)):
-                        for aj,j in enumerate((j0,j1)):
-                            matrix_rows.append(row_number)
-                            matrix_columns.append(int(unknown_index[i,j]))
-                            matrix_values.append(float(wi[ai]*wj[aj]))
-                    added=True
-            if not added:
-                i,j=coordinates[0]
-                matrix_rows.append(row_number)
-                matrix_columns.append(int(unknown_index[i,j]))
-                matrix_values.append(1.)
-            targets.append(0.)
-            row_number+=1
-    matrix=coo_matrix(
-        (matrix_values,(matrix_rows,matrix_columns)),
-        shape=(row_number,int(np.count_nonzero(unknown_mask)))).tocsr()
-    target=np.asarray(targets,np.float64)
-    maximum=(max(200,4*matrix.shape[1])
-             if lsmr_max_iterations is None else int(lsmr_max_iterations))
-    solution=lsmr(
-        matrix,target,atol=float(lsmr_atol),
-        btol=float(lsmr_btol),maxiter=maximum)
-    displacement=np.zeros(points.shape[:2],np.float64)
-    displacement[unknown_mask]=solution[0]
-    normal=_fill_boundary_normals(points,valid,boundary_mask,geometry["normal"])
-    displacement_vectors=displacement[...,None]*normal
-    observed,_=local_slopes_to_normals(slopes,normal,frame)
-    output=points+displacement_vectors
-    inferred=geometry["valid"] & unknown_mask & ~evidence.equation_valid
-    inferred_geometry=_surface_geometry(output,valid)
-    observed=np.where(inferred[...,None],inferred_geometry["normal"],observed)
-    observed=np.where(boundary_mask[...,None],normal,observed)
-    return LocalReconstructionResult(
-        xyz_out=output.astype(np.float32),
-        displacement=displacement.astype(np.float32),
-        displacement_vectors=displacement_vectors.astype(np.float32),
-        reference_normals=normal.astype(np.float32),
-        slopes=slopes.astype(np.float32),
-        observed_normals=observed.astype(np.float32),
-        curvature_correction=curvature.astype(np.float32),
-        confidence=evidence.confidence,valid_mask=valid,
-        boundary_mask=boundary_mask,solver_istop=int(solution[1]),
-        solver_iterations=int(solution[2]),solver_residual_norm=float(solution[3]),
-        trusted_no_contact_mask=trusted_no_contact,
-        photometric_valid_mask=photo,inferred_mask=inferred,
-        model_valid_mask=evidence.model_valid,prior_valid_mask=evidence.prior_valid,
-        equation_valid_mask=evidence.equation_valid)
+    if (isinstance(screened_poisson_lambda_per_mm2, bool)
+            or not np.isfinite(screened_poisson_lambda_per_mm2) or screened_poisson_lambda_per_mm2 < 0):
+        raise ValueError("screened_poisson_lambda_per_mm2 必须为非负有限数")
+    if not np.isfinite(trusted_no_contact_confidence) or not 0 < trusted_no_contact_confidence <= 1:
+        raise ValueError('trusted_no_contact_confidence must be in (0, 1]')
+    method, parameters = normal_model_parameters(calibration)
+    if method in ('mlp5', 'mlp8'):
+        if st is None or np.shape(st) != (*valid.shape, 2):
+            raise ValueError(f'{method} requires st with shape {(*valid.shape, 2)}')
+        st = np.asarray(st, np.float32)
+    else:
+        st = None
+    radii = resolve_zero_color_radii(
+        zero_color_inner_radius, zero_color_outer_radius,
+        zero_color_negative_inner_radius, zero_color_negative_outer_radius)
+    device = require_gpu_device()
+    with enable_x64(), jax.default_matmul_precision('highest'):
+        arrays = jax.device_put((points, valid, colors, photo, st, trusted_no_contact, parameters), device)
+        fields = jax.device_get(reconstruct_residual_grid_jax(
+            *arrays, method=method, radii=radii, trusted_confidence=trusted_no_contact_confidence,
+            no_contact_lambda=displacement_zero_lambda_per_mm2, screened_lambda=screened_poisson_lambda_per_mm2,
+            atol=lsmr_atol, btol=lsmr_btol, max_iterations=lsmr_max_iterations, linear_solver=linear_solver))
+    return LocalReconstructionResult.from_device_fields(fields)
 
 
 def _load_reconstruction_input(path: Path, expected_metadata=None):
@@ -761,6 +650,11 @@ def load_reconstruction_arrays(data, expected_metadata=None, *, include_st=False
     from utils.surface_sampling import sample_linear_rgb_to_surface
     from utils.surface_coordinates import COORDINATE_KIND, FRAME_CONVENTION
     metadata=json.loads(str(data['metadata'])) if 'metadata' in data else {}
+    if RGB_RESIDUAL_ALIGNMENT_KEY in data:
+        metadata[RGB_RESIDUAL_ALIGNMENT_KEY] = str(data[RGB_RESIDUAL_ALIGNMENT_KEY])
+    residual_alignment(metadata)
+    if expected_metadata is not None:
+        residual_alignment(expected_metadata)
     transfer = str(data['rgb_transfer_function']) if 'rgb_transfer_function' in data else metadata.get('rgb_transfer_function')
     declarations=('coordinate_kind','coordinate_chart_id','domain_kind','frame_convention','residual_domain','color_space')
     actual={key: str(data[key]) if key in data else metadata.get(key) for key in declarations}
@@ -802,6 +696,8 @@ def load_reconstruction_arrays(data, expected_metadata=None, *, include_st=False
         raise ValueError('Preview geometry cannot be used for local reconstruction')
     if new_path and ('color_residual_grid' in data or 'observed_color_grid' in data) and 'photometric_valid_mask' not in data:
         raise ValueError('Material-grid colors require photometric_valid_mask')
+    if expected_metadata is not None and 'background_model' in expected_metadata and 'color_residual_grid' not in data:
+        raise ValueError('A learned-background LUT requires a material-grid residual from its paired Background')
     if 'color_residual_grid' in data:
         colors=np.asarray(data['color_residual_grid'],np.float32)
         photo=np.isfinite(colors).all(axis=-1)
@@ -890,10 +786,14 @@ def load_reconstruction_arrays(data, expected_metadata=None, *, include_st=False
     return xyz,colors,geometry,photo,trusted
 
 
-def reconstruct_from_input(data, calibration, settings) -> LocalReconstructionResult:
+def reconstruct_from_input(data, calibration, settings, *,
+                           experimental_contact_offset_mm: float | None = None) -> LocalReconstructionResult:
     """Shared inference policy for image pipelines and preassembled NPZ inputs."""
+    expected_metadata = calibration.metadata
+    if experimental_contact_offset_mm is not None:
+        expected_metadata = dict(expected_metadata, contact_offset_mm=experimental_contact_offset_mm)
     xyz, colors, valid, photo, trusted, st = load_reconstruction_arrays(
-        data, calibration.metadata, include_st=True)
+        data, expected_metadata, include_st=True)
     result = reconstruct_local_surface(
         xyz, colors, calibration, st=st, valid_mask=valid, photometric_valid_mask=photo,
         zero_color_inner_radius=settings.zero_color_inner_radius,
@@ -904,83 +804,31 @@ def reconstruct_from_input(data, calibration, settings) -> LocalReconstructionRe
         trusted_no_contact_confidence=settings.trusted_no_contact_confidence,
         displacement_zero_lambda_per_mm2=(settings.displacement_zero_lambda_per_mm2
                                          if settings.no_contact_constraints_enabled else 0.),
+        screened_poisson_lambda_per_mm2=float(getattr(settings, 'screened_poisson_lambda_per_mm2', 0.0)),
         lsmr_atol=settings.lsmr_atol, lsmr_btol=settings.lsmr_btol,
-        lsmr_max_iterations=settings.lsmr_max_iterations)
-    if 'contact_offset_mm' in calibration.metadata:
-        result = replace(result, contact_offset_mm=float(calibration.metadata['contact_offset_mm']))
+        lsmr_max_iterations=settings.lsmr_max_iterations, linear_solver=getattr(settings, 'linear_solver', 'lsmr'))
+    if 'contact_offset_mm' in expected_metadata:
+        result = replace(result, contact_offset_mm=float(expected_metadata['contact_offset_mm']))
     if 'extrapolated_mask' in data:
         extrapolated = np.asarray(data['extrapolated_mask'], bool)
         if extrapolated.shape != valid.shape:
             raise ValueError('extrapolated_mask shape differs from the reconstruction grid')
         result = replace(result, extrapolated_mask=extrapolated & result.valid_mask)
-    result = replace(result, domain_kind=calibration.metadata.get('domain_kind'))
+    result = replace(result, domain_kind=calibration.metadata.get('domain_kind'),
+                     rgb_residual_alignment=residual_alignment(calibration.metadata))
     return result
 
 
 def save_reconstruction_result(
     result: LocalReconstructionResult, output: str | Path, *,
     preview_output: str | Path | None = None, show: bool = False,
+    compressed: bool = True,
 ) -> Path:
     """Save a local-result NPZ and optionally export or display its scientific figure."""
-    output = result.save(output)
+    output = result.save(output, compressed=compressed)
     print(f"局部重建完成: {output}；unknown={int(np.count_nonzero(~result.boundary_mask & result.valid_mask))} "
           f"iterations={result.solver_iterations} residual={result.solver_residual_norm:.6g}")
     if preview_output is not None or show:
         from reconstruction.viewer import view_reconstruction
         view_reconstruction(output, image_output=preview_output, show=show)
     return output
-
-
-def local_main() -> None:
-    """独立处理外部整体重建和参考图模块导出的 NPZ。"""
-    parser=argparse.ArgumentParser(description="离线 NPZ 局部接触形变重建")
-    parser.add_argument(
-        "--config",default=Path(__file__).resolve().parents[1]/"config.yaml",
-        help="配置文件；默认读取仓库根目录的 config.yaml")
-    source=parser.add_mutually_exclusive_group(required=True)
-    source.add_argument(
-        "--input",help="整体坐标、参考 RGB/色差和有效域 NPZ")
-    source.add_argument(
-        "--view",metavar="RESULT_NPZ",help="显示已有重建结果，不重新求解")
-    parser.add_argument(
-        "--calibration",help="覆盖所选法向标定模型")
-    parser.add_argument(
-        "--output",help="输出 NPZ；默认保存到 reconstruction.output_dir/pc")
-    parser.add_argument("--lsmr-atol",type=float,help="覆盖 LSMR atol")
-    parser.add_argument("--lsmr-btol",type=float,help="覆盖 LSMR btol")
-    parser.add_argument(
-        "--lsmr-max-iterations",type=int,help="覆盖 LSMR 最大迭代次数")
-    parser.add_argument("--show",action="store_true",help="重建完成后显示结果窗口")
-    parser.add_argument(
-        "--preview-output",help="显式导出三维曲面及位移图；默认只保存结果 NPZ")
-    args=parser.parse_args()
-    if args.view is not None:
-        if args.output is not None:
-            parser.error("--view 模式请用 --preview-output 指定预览图片路径")
-        from reconstruction.viewer import view_reconstruction
-        view_reconstruction(args.view,image_output=args.preview_output,
-                            show=args.show or args.preview_output is None)
-        return
-    settings=load_local_reconstruction_settings(
-        args.config,input_override=args.input,
-        calibration_override=args.calibration,output_override=args.output,
-        lsmr_atol_override=args.lsmr_atol,lsmr_btol_override=args.lsmr_btol,
-        lsmr_max_iterations_override=args.lsmr_max_iterations)
-    calibration=load_normal_model(settings.calibration_file)
-    if 'contact_offset_mm' in calibration.metadata:
-        configured_offset = load_contact_surface_offset_mm(args.config)
-        if not np.isclose(float(calibration.metadata['contact_offset_mm']), configured_offset, rtol=0, atol=1e-9):
-            raise ValueError('Normal model contact_offset_mm differs from configuration; rerun calibration')
-    with np.load(settings.input_file, allow_pickle=False) as data:
-        result = reconstruct_from_input(data, calibration, settings)
-    save_reconstruction_result(result, settings.output_file,
-                               preview_output=args.preview_output, show=args.show)
-
-
-def main() -> None:
-    """离线局部重建与结果可视化入口。"""
-    local_main()
-
-
-if __name__=="__main__":
-    main()

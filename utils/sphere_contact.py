@@ -39,6 +39,16 @@ class SphereContact:
     boundary_px: np.ndarray
 
 
+@dataclass(frozen=True)
+class _ContactCenter:
+    parameters: np.ndarray
+    frame: np.ndarray
+    sigma_mm: float
+    normalized: np.ndarray
+    distances: np.ndarray
+    samples: np.ndarray
+
+
 class SphereSurfaceContact:
     """Compute a star-shaped surface/sphere intersection for interactive use.
 
@@ -64,6 +74,7 @@ class SphereSurfaceContact:
         angles = np.arange(_DIRECTIONS) * (2 * np.pi / _DIRECTIONS)
         self._directions = np.column_stack((np.cos(angles), np.sin(angles)))
         self._prepare_visibility_grid(seed_grid)
+        self._center_cache: tuple[np.ndarray, _ContactCenter] | None = None
 
     def compute(
         self, center_px: np.ndarray, depth_mm: float, radius_mm: float, side: int,
@@ -97,34 +108,11 @@ class SphereSurfaceContact:
         if not np.isfinite(contact_radius_squared) or contact_radius_squared <= 0:
             raise ValueError('depth_mm and radius_mm are outside the numerical range')
 
-        inverse = invert_surface_projection(point[None], self.surface, self.camera, self.seed_grid,
-                                            triangles=self._projection_triangles)
-        if not inverse.valid[0]:
-            raise ValueError('Contact center has no unique surface inverse')
-        center_parameters = inverse.parameters[0]
-        origin = inverse.xyz[0]
-        _, origin_visible = project_points(origin[None], self.camera)
-        if not origin_visible[0]:
-            raise ValueError('Contact center is not visible')
-        da, db, normal = self._surface_frame(center_parameters[None])
-        e1 = da[0] / np.linalg.norm(da[0])
-        n0 = normal[0]
-        frame = np.stack((origin, e1, np.cross(n0, e1), n0))
+        center = self._prepare_center(point)
+        origin, _, _, n0 = center.frame
         sphere = Sphere(origin + side * (radius-depth) * n0, radius)
 
-        normalized_center = (center_parameters-self._lower) / self._span
-        if np.any(normalized_center <= 0) or np.any(normalized_center >= 1):
-            raise ValueError('Contact center is on the surface boundary')
-        directions = self._directions
-        with np.errstate(divide='ignore'):
-            limits = np.where(directions > 0, (1-normalized_center)/directions,
-                              np.where(directions < 0, -normalized_center/directions, np.inf))
-        edge = np.min(limits, axis=1)
-        fractions = np.linspace(0, 1, _RADIAL_INTERVALS + 1)
-        positions = edge[:, None] * fractions[None, :]
-        parameters = self._parameters_on_rays(normalized_center, positions)
-        samples = self._evaluate(parameters.reshape(-1, 2)).reshape(_DIRECTIONS, -1, 3)
-        values = self._residual(samples, origin, sphere.center, contact_radius_squared)
+        values = self._residual(center.samples, origin, sphere.center, contact_radius_squared)
         inside = values < 0
         changes = inside[:, :-1] != inside[:, 1:]
         if (not inside[:, 0].all() or inside[:, -1].any()
@@ -133,17 +121,11 @@ class SphereSurfaceContact:
             raise ValueError('Sphere intersection is truncated or has multiple crossings')
         first = np.argmax(changes, axis=1)
         row = np.arange(_DIRECTIONS)
-        left, right = positions[row, first], positions[row, first+1]
-        # A fixed number of vectorized steps gives sub-micron accuracy for
-        # ordinary patch dimensions without approximating the surface itself.
-        for _ in range(40):
-            middle = (left+right) / 2
-            ab = self._parameters_on_rays(normalized_center, middle)
-            value = self._residual(self._evaluate(ab), origin, sphere.center, contact_radius_squared)
-            left = np.where(value < 0, middle, left)
-            right = np.where(value < 0, right, middle)
-        boundary_parameters = self._parameters_on_rays(normalized_center, (left+right)/2)
-        boundary_xyz = self._evaluate(boundary_parameters)
+        boundary_parameters, boundary_xyz = self._refine_boundary(
+            center, sphere.center, contact_radius_squared,
+            center.distances[row, first], center.distances[row, first+1],
+            values[row, first], values[row, first+1],
+        )
         error_mm = np.abs(np.linalg.norm(boundary_xyz-sphere.center, axis=1)-radius)
         if not np.isfinite(error_mm).all() or np.any(error_mm > 1e-9*max(1, radius)):
             raise ValueError('Sphere intersection did not converge')
@@ -151,6 +133,7 @@ class SphereSurfaceContact:
         if not visible.all():
             raise ValueError('Sphere intersection leaves the visible image')
         da, db, normals = self._surface_frame(boundary_parameters)
+        directions = self._directions
         radial_tangent = (da * (directions[:, 0]*self._span[0])[:, None]
                           + db * (directions[:, 1]*self._span[1])[:, None])
         transverse = np.einsum('ij,ij->i', boundary_xyz-sphere.center, radial_tangent)
@@ -163,9 +146,80 @@ class SphereSurfaceContact:
                           * abs(origin_facing))):
             raise ValueError('Sphere intersection or its projection is degenerate')
         self._check_image_boundary(boundary_px, boundary_parameters)
-        return SphereContact(sphere, center_parameters.copy(), frame,
-                             float(inverse.sigma_mm[0]), boundary_parameters,
+        return SphereContact(sphere, center.parameters.copy(), center.frame.copy(),
+                             center.sigma_mm, boundary_parameters,
                              boundary_xyz, boundary_px)
+
+    def _prepare_center(self, point: np.ndarray) -> _ContactCenter:
+        cached = self._center_cache
+        if cached is not None and np.array_equal(point, cached[0]):
+            return cached[1]
+
+        inverse = invert_surface_projection(point[None], self.surface, self.camera, self.seed_grid,
+                                            triangles=self._projection_triangles)
+        if not inverse.valid[0]:
+            raise ValueError('Contact center has no unique surface inverse')
+        parameters = inverse.parameters[0]
+        origin = inverse.xyz[0]
+        _, origin_visible = project_points(origin[None], self.camera)
+        if not origin_visible[0]:
+            raise ValueError('Contact center is not visible')
+        da, _, normal = self._surface_frame(parameters[None])
+        e1 = da[0] / np.linalg.norm(da[0])
+        n0 = normal[0]
+        frame = np.stack((origin, e1, np.cross(n0, e1), n0))
+
+        normalized = (parameters-self._lower) / self._span
+        if np.any(normalized <= 0) or np.any(normalized >= 1):
+            raise ValueError('Contact center is on the surface boundary')
+        directions = self._directions
+        with np.errstate(divide='ignore'):
+            limits = np.where(directions > 0, (1-normalized)/directions,
+                              np.where(directions < 0, -normalized/directions, np.inf))
+        edge = np.min(limits, axis=1)
+        distances = edge[:, None] * np.linspace(0, 1, _RADIAL_INTERVALS + 1)
+        rays = self._parameters_on_rays(normalized, distances)
+        samples = self._evaluate(rays.reshape(-1, 2)).reshape(_DIRECTIONS, -1, 3)
+        # Depth and sphere radius affect the residual, while the surface scan
+        # only depends on the center pixel. Keep the most recent scan bounded.
+        center = _ContactCenter(parameters, frame, float(inverse.sigma_mm[0]), normalized, distances, samples)
+        self._center_cache = point.copy(), center
+        return center
+
+    def _refine_boundary(self, center, sphere_center, contact_radius_squared, left, right, left_value, right_value):
+        origin = center.frame[0]
+        trial_left, trial_right = left, right
+        previous, current = left, right
+        previous_value, current_value = left_value, right_value
+        tolerance = 1e-12 * contact_radius_squared
+        # Prefer a secant step when it stays inside the verified bracket.
+        # Keep converged rays fixed while the remaining rays refine their brackets.
+        for _ in range(10):
+            with np.errstate(divide='ignore', invalid='ignore', over='ignore'):
+                step = current - (current_value / (current_value - previous_value)) * (current - previous)
+            inside_bracket = (step > trial_left) & (step < trial_right)
+            trial = np.where(inside_bracket, step, (trial_left + trial_right) / 2)
+            trial = np.where(np.abs(current_value) <= tolerance, current, trial)
+            parameters = self._parameters_on_rays(center.normalized, trial)
+            xyz = self._evaluate(parameters)
+            value = self._residual(xyz, origin, sphere_center, contact_radius_squared)
+            if np.all(np.abs(value) <= tolerance):
+                return parameters, xyz
+            inside = value < 0
+            trial_left = np.where(inside, trial, trial_left)
+            trial_right = np.where(inside, trial_right, trial)
+            previous, current = current, trial
+            previous_value, current_value = current_value, value
+
+        # Retain the original bracket and bisection budget for hard intersections.
+        for _ in range(40):
+            middle = (left+right) / 2
+            ab = self._parameters_on_rays(center.normalized, middle)
+            value = self._residual(self._evaluate(ab), origin, sphere_center, contact_radius_squared)
+            left = np.where(value < 0, middle, left)
+            right = np.where(value < 0, right, middle)
+        parameters = self._parameters_on_rays(center.normalized, (left+right)/2)
+        return parameters, self._evaluate(parameters)
 
     def _parameters_on_rays(self, center, distance):
         direction = self._directions
@@ -254,21 +308,31 @@ class SphereSurfaceContact:
 
         candidates = self._triangle_tree.query_ball_point(pixels, self._triangle_radius)
         triangles = self._projection_triangles
-        for pixel, parameter, ids in zip(pixels, parameters, candidates):
-            ids, weights = triangles.containing(pixel, ids)
-            if not len(ids):
-                raise ValueError('Sphere intersection is outside the visible surface grid')
-            seeds = np.sum(triangles.parameters[ids]*weights[:, :, None], axis=1)
-            separation = np.max(np.abs((seeds-parameter)/self._span), axis=1)
-            cell_size = np.max(np.ptp(triangles.parameters[ids]/self._span, axis=1), axis=1)
-            for seed in seeds[separation > np.maximum(1e-4, 0.1*cell_size)]:
-                def residual(normalized):
-                    xyz = self._evaluate((self._lower+normalized*self._span)[None])
-                    return project_points(xyz, self.camera)[0][0]-pixel
+        point_rows = np.repeat(np.arange(len(pixels)), [len(ids) for ids in candidates])
+        ids = np.concatenate(candidates).astype(int, copy=False)
+        matched, weights = triangles.containing_pairs(pixels[point_rows], ids)
+        point_rows = point_rows[matched]
+        unobserved = np.flatnonzero(np.bincount(point_rows, minlength=len(pixels)) == 0)
+        vertices = triangles.parameters[ids[matched]]
+        seeds = np.sum(vertices*weights[:, :, None], axis=1)
+        separation = np.max(np.abs((seeds-parameters[point_rows])/self._span), axis=1)
+        cell_size = np.max(np.ptp(vertices/self._span, axis=1), axis=1)
+        distant = separation > np.maximum(1e-4, 0.1*cell_size)
+        if len(unobserved):
+            # Preserve the first failure in contour order.
+            distant &= point_rows < unobserved[0]
+        for point_row, seed in zip(point_rows[distant], seeds[distant], strict=True):
+            pixel, parameter = pixels[point_row], parameters[point_row]
 
-                initial = np.clip((seed-self._lower)/self._span, 0, 1)
-                result = least_squares(residual, initial, bounds=(0, 1), max_nfev=50,
-                                       ftol=1e-10, xtol=1e-10, gtol=1e-10)
-                if (np.linalg.norm(residual(result.x)) <= 1
-                        and np.max(np.abs(result.x-(parameter-self._lower)/self._span)) > 1e-4):
-                    raise ValueError('Sphere intersection has an ambiguous surface projection')
+            def residual(normalized):
+                xyz = self._evaluate((self._lower+normalized*self._span)[None])
+                return project_points(xyz, self.camera)[0][0]-pixel
+
+            initial = np.clip((seed-self._lower)/self._span, 0, 1)
+            result = least_squares(residual, initial, bounds=(0, 1), max_nfev=50,
+                                   ftol=1e-10, xtol=1e-10, gtol=1e-10)
+            if (np.linalg.norm(residual(result.x)) <= 1
+                    and np.max(np.abs(result.x-(parameter-self._lower)/self._span)) > 1e-4):
+                raise ValueError('Sphere intersection has an ambiguous surface projection')
+        if len(unobserved):
+            raise ValueError('Sphere intersection is outside the visible surface grid')

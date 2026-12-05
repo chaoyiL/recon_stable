@@ -1,0 +1,48 @@
+{
+  "calibration_source": "assets/stereo_calibration.json",
+  "board_rect": [
+    1318,
+    415,
+    111,
+    308
+  ],
+  "num_markers": 48,
+  "surface_model_status": "estimated",
+  "surface_model_reprojection_rms_px": 0.23467561704032874,
+  "surface_model_metric_max": 0.0027613498965290972,
+  "surface_model_center_xyz_mm": [
+    54.81159071243621,
+    -8.99564417021685,
+    235.22543551255413
+  ],
+  "surface_model_z_range_mm": [
+    234.12684284424998,
+    237.27810609937364
+  ],
+  "surface_model_plane_fit_rms_mm": 0.39270365326229745,
+  "surface_model_dense_plane_fit_rms_mm": 0.31461898272030436,
+  "surface_model_normal": [
+    0.19626075996018452,
+    0.0055310525283740475,
+    -0.9805361398529779
+  ],
+  "pnp_reprojection_rms_px": 1.0915597736870633,
+  "pnp_center_xyz_mm": [
+    54.801943512630686,
+    -8.99335335965804,
+    235.17163043875976
+  ],
+  "pnp_z_range_mm": [
+    233.41530702472974,
+    236.92795385278967
+  ],
+  "pnp_normal": [
+    0.2212379198380092,
+    0.005710038769170484,
+    -0.9752031471867825
+  ],
+  "bicubic_vs_pnp_3d_rms_mm": 0.42044484928708814,
+  "bicubic_vs_pnp_3d_max_mm": 0.8432052107472157,
+  "bicubic_vs_pnp_z_diff_mean_mm": 0.05380507379439692,
+  "bicubic_vs_pnp_normal_angle_deg": 1.46341858732238
+}

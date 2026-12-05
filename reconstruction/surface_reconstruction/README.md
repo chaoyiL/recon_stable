@@ -25,7 +25,7 @@
 uv sync
 ```
 
-`requirements.txt` 保留独立整体重建实验使用的依赖版本记录。整体重建算法本身使用 NumPy、SciPy、OpenCV，不需要模型权重。
+`requirements.txt` 保留独立整体重建实验使用的依赖版本记录。NumPy、SciPy 和 OpenCV 负责 marker 检测与曲面参数拟合，JAX CUDA 计算导出的整体曲面网格。运行这一入口需要可用的 JAX CUDA 设备。
 
 
 打开摄像头：
@@ -70,10 +70,13 @@ reconstruction/surface_reconstruction/
 ├── run_reconstruction.py    # 主链 provider、独立输入、调度与结果保存
 ├── start.bat                # Windows 便捷启动
 ├── config.json              # 相机、数据路径与求解参数
-├── requirements.txt         # 三项运行依赖及验证版本
+├── requirements.txt         # 独立运行依赖及验证版本
 ├── markers.py               # 区域检测、候选可视化、十字中心检测、网格排序
 ├── tracking.py              # 二维初始化、连续编号跟踪与局部找回
 ├── surface.py               # 三维曲面拟合与姿态对齐
+├── _surface_candidates.py   # 候选求解与初始化进程池
+├── _surface_objective.py    # 帧内残差与解析 Jacobian
+├── _surface_objective.c     # 可选的 float64 Jacobian 内核
 ├── display.py               # 标记叠加、曲面渲染、OBJ 导出
 ├── data/
 │   ├── camera_params.npz    # camera_matrix、dist_coeffs
@@ -88,7 +91,7 @@ reconstruction/surface_reconstruction/
 再按 `config.yaml` 中的三套尺寸，用冻结参考弧长图反解原生参数并采样 XYZ、图像 UV、原生材料坐标和 st。
 黑框内部真实轮廓提供完整胶皮 mask，包含 marker 位置。
 `process(frame, fit=False)` 与 `fit_observations` 分离跟踪和拟合，图片标定从同一参考图恢复 ID，
-标注后排除接触区 marker 再拟合。`draw_contact_area` 和 `optical_anno` 从当前图检测十字，用参考网格的空间排列恢复编号。`reset` 默认保留参考坐标图；`get-surface --coordinate-reference`
+使用全量有效 PVC marker 拟合整体曲面。`draw_contact_area` 和 `optical_anno` 从当前图检测十字，用参考网格的空间排列恢复编号。`reset` 默认保留参考坐标图；`get-surface --coordinate-reference`
 可复用标定坐标图。命令、缓存与标注操作详见 [主链说明](../../docs/structure.md)。
 
 ## 4. 算法流程
@@ -97,10 +100,14 @@ reconstruction/surface_reconstruction/
 2. **持续跟踪。** 使用前后向光流与一对一检测匹配维持编号。搜索区域随纸片移动；局部找回必须匹配到真实检测中心，不把预测位置当作观测。
 3. **表示三维曲面。** 使用双三次参数曲面 `Q(x,y)`，16 个三维系数共 48 个标量同时描述位置、姿态与平滑变形，不限定单一弯曲轴。
 4. **联合优化。** 用鲁棒非线性最小二乘拟合图像投影，并约束 `|∂Q/∂x|≈1`、`|∂Q/∂y|≈1`、`∂Q/∂x·∂Q/∂y≈0`，限制局部拉伸和剪切。另有弱高阶系数正则项以抑制无观测支持的起伏。
-5. **利用连续帧。** 首帧尝试平面及多个弯曲方向的初值；后续先估计前一曲面在当前相机下的刚体姿态，再施加较弱的形状连续性约束。竞争形状各自使用对应先验，不锁定固定相机平面。
-6. **质量检查。** 少量明显误匹配剔除后重算；几何或投影误差不合格时不输出三维结果。连续失败后重新初始化，并增加片段编号。
+5. **初始化与跟踪。** 初次拟合或跟踪重置时，从一个平面和六个圆柱弯曲初值出发。六个弯曲初值分别覆盖 0°、90°、45° 三个方向和正负曲率。每个初值先用 PnP 对齐，再独立求解。后续帧以刚体对齐的上一帧曲面为先验。若上一帧存在形状歧义，主解和备选解分别延续。
+6. **选择与检查。** 所有候选按初值顺序收齐，统一用去除时间先验的目标打分。原有的主分支延续、歧义判定、异常观测剔除后的重算和接受阈值共同决定输出。
 
-曲面采用差分度量约束，没有把纸面弧长直接作为弯曲后两点间的直线距离。实现借鉴等距形变与模板重建原理，并非某篇论文的逐式复现。
+### 拟合如何加速
+
+- **并行计算初值。** 在支持的 POSIX 环境中，常驻会话按需启动工作进程，每个进程使用单线程 BLAS 求解一个候选，完成后领取下一个。父进程按初值顺序评分，因此任务完成先后不影响选解。默认四个进程取自相同七候选在 2、4、7 个进程上的耗时对照。进程数受可用 CPU 和候选数限制。当前 BLAS 已启用多线程或并行环境不可用时，在调用进程按原顺序求解。
+- **复用同帧计算。** 每帧只计算一次观测去畸变、置信度权重和可见点基矩阵。每个候选独立缓存最近一次残差求值使用的三维点、深度和曲面切向量。求解器在相同系数上请求解析 Jacobian（残差对 48 个系数的导数矩阵）时复用这些量。系数变化或剔除观测后重新计算。
+- **直接填写导数矩阵。** 正则项、时间先验的固定导数按需构造。常驻会话可用本机 C 编译器一次构建 float64 内核，按原运算顺序填写变化的行。NumPy 提供同公式实现。单图命令采用串行七候选与同帧缓存，已有内核时直接复用，独立启动时省去创建进程池和编译的开销。
 
 ## 5. 配置与命令行
 
@@ -115,6 +122,7 @@ reconstruction/surface_reconstruction/
 | `metric_sigma` | 局部等距残差尺度，无量纲 |
 | `temporal_sigma_mm` | 运动对齐后的形状先验尺度，越大约束越弱 |
 | `max_nfev` / `initialization_nfev` | 跟踪与初始化的求解预算 |
+| `initialization_workers` | 常驻会话冷启动的并行进程上限，默认 4。设为 1 时串行求解所有候选 |
 | `max_reprojection_px` | 拒绝三维估计的投影 RMS 阈值 |
 | `max_metric_error` | 局部长度/正交性误差的拒绝阈值 |
 

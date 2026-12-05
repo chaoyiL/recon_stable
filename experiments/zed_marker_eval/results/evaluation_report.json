@@ -1,0 +1,35 @@
+{
+  "reference_gt": "FoundationStereo ViT-L dense depth/XYZ (left rectified camera frame)",
+  "calibration_source": "assets/stereo_calibration.json",
+  "depth_axis": "Left rectified camera optical axis (+Z, perpendicular to rectified image plane)",
+  "error_sign": "Mono SurfaceModel - FoundationStereo GT",
+  "relative_accuracy_formula": "(1 - error / gt_ref) * 100%",
+  "valid_depth_pixels": 23253,
+  "valid_normal_pixels": 19813,
+  "fs_z_median_mm": 235.72628784179688,
+  "mono_z_median_mm": 234.66537475585938,
+  "absolute_depth_error_mm": {
+    "gt_ref": 235.72628784179688,
+    "rmse": 1.0353280046590734,
+    "rmse_rel_accuracy_pct": 99.56079230104623,
+    "std": 0.11258140939022415,
+    "p95": 1.17352294921875,
+    "p95_rel_accuracy_pct": 99.50216712783161
+  },
+  "zero_mean_depth_error_mm": {
+    "gt_ref": 3.2085766601562398,
+    "rmse": 0.11257898857097903,
+    "rmse_rel_accuracy_pct": 96.49131061853772,
+    "std": 0.11258140939022415,
+    "p95": 0.2054738147394204,
+    "p95_rel_accuracy_pct": 93.59610704363178
+  },
+  "local_normal_angle_error_deg": {
+    "gt_ref": 24.36319027154555,
+    "rmse": 1.8286814136675182,
+    "rmse_rel_accuracy_pct": 92.49408064672349,
+    "std": 0.8658279160792657,
+    "p95": 3.1309603356349,
+    "p95_rel_accuracy_pct": 87.14880809640256
+  }
+}

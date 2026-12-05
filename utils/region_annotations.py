@@ -12,6 +12,36 @@ BOUNDARY_SAMPLE_COUNT = 128
 EDITOR_VERTEX_COUNT = 16
 
 
+@dataclass(frozen=True)
+class RightEdgeDefect:
+    """Local inset from the rightmost interior pixel, in original image pixels."""
+
+    rows: tuple[int, int]
+    inset_px: int
+
+    def __post_init__(self):
+        if (not isinstance(self.rows, (tuple, list)) or len(self.rows) != 2
+                or any(type(row) is not int for row in self.rows)
+                or not 0 <= self.rows[0] < self.rows[1]):
+            raise ValueError('Defect rows must be a zero-based, half-open integer interval')
+        if type(self.inset_px) is not int or self.inset_px < 0:
+            raise ValueError('Defect inset must be a nonnegative integer')
+        object.__setattr__(self, 'rows', tuple(self.rows))
+
+    def mask(self, inner_mask: np.ndarray) -> np.ndarray:
+        """Return the H×W boolean mask of excluded interior pixels."""
+        first, stop = self.rows
+        inner = np.asarray(inner_mask, dtype=bool)
+        height, width = inner.shape
+        if stop > height or self.inset_px >= width:
+            raise ValueError('Right-edge defect region exceeds the image dimensions')
+        band = inner[first:stop]
+        right = width - 1 - np.argmax(band[:, ::-1], axis=1)
+        defect = np.zeros_like(inner)
+        defect[first:stop] = band & (np.arange(width) > right[:, None] - self.inset_px)
+        return defect
+
+
 @dataclass
 class RegionAnnotation:
     image: str

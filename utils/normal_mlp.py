@@ -14,7 +14,6 @@ import tempfile
 from typing import Any
 
 import numpy as np
-from scipy.spatial import cKDTree
 
 
 FEATURE_ORDERS = {
@@ -88,7 +87,7 @@ def assemble_normal_features(
 
 @dataclass(frozen=True)
 class MLPCalibration:
-    """Tanh MLP parameters and training-only support for local p/q slopes."""
+    """Tanh MLP parameters for local p/q slopes."""
 
     method: str
     weights: tuple[np.ndarray, ...]
@@ -97,21 +96,20 @@ class MLPCalibration:
     feature_scale: np.ndarray
     color_min: np.ndarray
     color_max: np.ndarray
-    support_features: np.ndarray
-    support_threshold: float
     metadata: dict[str, Any] = field(default_factory=dict)
     training_info: dict[str, Any] = field(default_factory=dict)
-    _support_tree: cKDTree = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.method not in FEATURE_ORDERS:
             raise ValueError(f'Unknown MLP method: {self.method}')
         dimension = len(FEATURE_ORDERS[self.method])
-        widths = (dimension, 32, 32, 32, 2)
         weights = tuple(np.asarray(w, np.float32) for w in self.weights)
         biases = tuple(np.asarray(b, np.float32) for b in self.biases)
-        if len(weights) != 4 or len(biases) != 4:
-            raise ValueError('MLP requires four weight matrices and biases')
+        if len(weights) < 2 or len(weights) != len(biases):
+            raise ValueError('MLP requires hidden layers and an output layer')
+        if any(weight.ndim != 2 or weight.shape[1] < 1 for weight in weights):
+            raise ValueError('MLP layers require nonempty weight matrices')
+        widths = (dimension, *(weight.shape[1] for weight in weights[:-1]), 2)
         for index, (weight, bias) in enumerate(zip(weights, biases, strict=True)):
             if weight.shape != (widths[index], widths[index + 1]) or bias.shape != (widths[index + 1],):
                 raise ValueError(f'Invalid MLP layer {index} shape')
@@ -121,7 +119,6 @@ class MLPCalibration:
         scale = np.asarray(self.feature_scale, np.float32)
         lower = np.asarray(self.color_min, np.float32)
         upper = np.asarray(self.color_max, np.float32)
-        support = np.asarray(self.support_features, np.float32)
         if mean.shape != (dimension,) or scale.shape != (dimension,):
             raise ValueError('MLP normalization shape mismatch')
         if not np.isfinite(mean).all() or not np.isfinite(scale).all() or np.any(scale <= 0):
@@ -129,11 +126,6 @@ class MLPCalibration:
         if lower.shape != (3,) or upper.shape != (3,) or not np.isfinite(lower).all() \
                 or not np.isfinite(upper).all() or np.any(upper < lower):
             raise ValueError('Invalid training RGB range')
-        if support.ndim != 2 or support.shape[1] != dimension or len(support) == 0 \
-                or not np.isfinite(support).all():
-            raise ValueError('Support features must be a finite nonempty NxD array')
-        if not np.isfinite(self.support_threshold) or self.support_threshold < 0:
-            raise ValueError('Support threshold must be finite and nonnegative')
         if not isinstance(self.metadata, dict) or not isinstance(self.training_info, dict):
             raise ValueError('MLP metadata and training_info must be mappings')
         metadata = dict(self.metadata)
@@ -142,16 +134,17 @@ class MLPCalibration:
         metadata['method'] = self.method
         for key, value in dict(weights=weights, biases=biases, feature_mean=mean,
                                feature_scale=scale, color_min=lower, color_max=upper,
-                               support_features=support,
-                               support_threshold=float(self.support_threshold),
                                metadata=metadata,
-                               training_info=dict(self.training_info),
-                               _support_tree=cKDTree(support)).items():
+                               training_info=dict(self.training_info)).items():
             object.__setattr__(self, key, value)
 
     @property
     def feature_order(self) -> tuple[str, ...]:
         return FEATURE_ORDERS[self.method]
+
+    @property
+    def hidden_widths(self) -> tuple[int, ...]:
+        return tuple(weight.shape[1] for weight in self.weights[:-1])
 
     def save(self, path: str | Path, **metadata: Any) -> Path:
         """Atomically save parameters and declarations without object arrays."""
@@ -161,16 +154,16 @@ class MLPCalibration:
         combined.update(metadata)
         if combined.get('method') != self.method:
             raise ValueError('MLP metadata method does not match model method')
+        version = 1 if self.hidden_widths == (32, 32, 32) else 2
         values = dict(
-            format_version=np.asarray(1, np.int32), model_kind=np.asarray(MODEL_KIND),
+            format_version=np.asarray(version, np.int32), model_kind=np.asarray(MODEL_KIND),
             method=np.asarray(self.method), output_kind=np.asarray('local_slopes'),
             normal_convention=np.asarray(NORMAL_CONVENTION),
             color_residual_mode=np.asarray('signed'), activation=np.asarray('tanh'),
             output_activation=np.asarray('linear'), anchor_zero=np.asarray(True),
             feature_order=np.asarray(self.feature_order), feature_mean=self.feature_mean,
             feature_scale=self.feature_scale, color_min=self.color_min,
-            color_max=self.color_max, support_features=self.support_features,
-            support_threshold=np.asarray(self.support_threshold, np.float64),
+            color_max=self.color_max,
             curvature_units=np.asarray('mm^-1'),
             curvature_basis=np.asarray('local_tangent_e1_e2'),
             curvature_source=np.asarray('current_overall_contact_surface'),
@@ -178,6 +171,8 @@ class MLPCalibration:
             training_info=np.asarray(json.dumps(self.training_info, ensure_ascii=False,
                                                 default=_json_default)),
         )
+        if version == 2:
+            values['hidden_widths'] = np.asarray(self.hidden_widths, np.int32)
         for index, (weight, bias) in enumerate(zip(self.weights, self.biases, strict=True)):
             values[f'weight_{index}'] = weight
             values[f'bias_{index}'] = bias
@@ -202,21 +197,27 @@ class MLPCalibration:
                             output_activation='linear', curvature_units='mm^-1',
                             curvature_basis='local_tangent_e1_e2',
                             curvature_source='current_overall_contact_surface')
-            if int(data['format_version']) != 1 or any(
+            version = int(data['format_version'])
+            if version not in (1, 2) or any(
                 str(data[key]) != value for key, value in expected.items()
             ) or not bool(data['anchor_zero']):
                 raise ValueError('Unsupported MLP model declaration')
             method = str(data['method'])
             if method not in FEATURE_ORDERS or tuple(data['feature_order'].tolist()) != FEATURE_ORDERS[method]:
                 raise ValueError('MLP feature order does not match its method')
+            hidden = np.asarray((32, 32, 32)) if version == 1 else data['hidden_widths']
+            if hidden.ndim != 1 or not len(hidden) or hidden.dtype.kind not in 'iu' or np.any(hidden < 1):
+                raise ValueError('Invalid MLP hidden widths')
+            weights = tuple(data[f'weight_{index}'] for index in range(len(hidden) + 1))
+            if any(weight.ndim != 2 or weight.shape[1] != width
+                   for weight, width in zip(weights, (*hidden, 2), strict=True)):
+                raise ValueError('MLP layer shapes do not match declared widths')
             return cls(
                 method=method,
-                weights=tuple(data[f'weight_{index}'] for index in range(4)),
-                biases=tuple(data[f'bias_{index}'] for index in range(4)),
+                weights=weights,
+                biases=tuple(data[f'bias_{index}'] for index in range(len(weights))),
                 feature_mean=data['feature_mean'], feature_scale=data['feature_scale'],
                 color_min=data['color_min'], color_max=data['color_max'],
-                support_features=data['support_features'],
-                support_threshold=float(data['support_threshold']),
                 metadata=json.loads(str(data['metadata'])),
                 training_info=json.loads(str(data['training_info'])),
             )
@@ -231,7 +232,13 @@ def predict_mlp(
     curvature_per_mm: np.ndarray | None = None,
     curvature_valid_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return raw slopes and empirical support; never clip a finite input."""
+    """Return anchored slopes (..., 2) and a validity mask (...).
+
+    The mask requires finite inputs and predictions, the requested valid mask,
+    and material coordinates in [0, 1] when used. Continuous MLP predictions
+    extrapolate smoothly outside the training RGB bounding box; validation
+    still tracks RGB box coverage separately via ``model.color_min/color_max``.
+    """
     features, valid = assemble_normal_features(
         colors, model.method, st=st, curvature_per_mm=curvature_per_mm,
         curvature_valid_mask=curvature_valid_mask,
@@ -267,17 +274,12 @@ def predict_mlp(
     with np.errstate(over='ignore', invalid='ignore'):
         prediction = evaluate(normalized) - evaluate(zero)
     finite = np.isfinite(prediction).all(axis=1)
-    source, normalized, indices, prediction = (
-        source[finite], normalized[finite], indices[finite], prediction[finite]
-    )
+    source, indices, prediction = source[finite], indices[finite], prediction[finite]
     if len(indices) == 0:
         return slopes.reshape(*shape, 2), supported.reshape(shape)
     slopes[indices] = prediction
-    in_range = np.all(
-        (source[:, :3] >= model.color_min) & (source[:, :3] <= model.color_max), axis=1
-    )
-    distance = model._support_tree.query(normalized, k=1)[0]
+    in_domain = np.ones(len(indices), dtype=bool)
     if model.method in ('mlp5', 'mlp8'):
-        in_range &= np.all((source[:, 3:5] >= 0) & (source[:, 3:5] <= 1), axis=1)
-    supported[indices] = in_range & (distance <= model.support_threshold)
+        in_domain = np.all((source[:, 3:5] >= 0) & (source[:, 3:5] <= 1), axis=1)
+    supported[indices] = in_domain
     return slopes.reshape(*shape, 2), supported.reshape(shape)

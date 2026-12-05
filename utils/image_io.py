@@ -21,6 +21,10 @@ NPZ_KEYS = {
     "format_version",
 }
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
+_ENCODED_LEVELS = np.broadcast_to(np.arange(256, dtype=np.uint8)[None, :, None], (1, 256, 3))
+_LINEAR_DECODE_LUT = np.ascontiguousarray(
+    bgr8_to_linear_rgb(_ENCODED_LEVELS)[0, :, 0].reshape(256, 1)
+)
 
 
 def validate_linear_rgb(image: np.ndarray) -> np.ndarray:
@@ -36,11 +40,23 @@ def validate_linear_rgb(image: np.ndarray) -> np.ndarray:
         raise ValueError("linear_rgb 必须是 HxWx3 RGB 数组")
     if values.shape[0] == 0 or values.shape[1] == 0:
         raise ValueError("linear_rgb 的图像宽高必须大于 0")
-    if not np.all(np.isfinite(values)):
+    minimum, maximum = np.min(values), np.max(values)
+    if not np.isfinite(minimum) or not np.isfinite(maximum):
         raise ValueError("linear_rgb 必须包含有限值")
-    if np.any(values < 0.0) or np.any(values > 1.0):
+    if minimum < 0.0 or maximum > 1.0:
         raise ValueError("linear_rgb 数值必须在 [0, 1] 范围内")
     return values
+
+
+def bgr8_to_linear_rgb_for_tracking(image_bgr: np.ndarray) -> np.ndarray:
+    """Decode H x W BGR8 to float32 linear RGB with the existing BT.709 table."""
+    values = np.asarray(image_bgr)
+    if values.ndim != 3 or values.shape[-1] != 3 or values.dtype != np.uint8:
+        raise ValueError("image_bgr 必须是 HxWx3 uint8")
+    if values.size == 0:
+        return bgr8_to_linear_rgb(values)
+    rgb = cv2.cvtColor(values, cv2.COLOR_BGR2RGB)
+    return cv2.LUT(rgb, _LINEAR_DECODE_LUT)
 
 
 def cached_linear_rgb(
@@ -99,12 +115,25 @@ def load_linear_image(path: str | Path) -> np.ndarray:
         except (OSError, KeyError) as error:
             raise ValueError(f"无法读取线性 RGB NPZ 图像 {image_path}: {error}") from error
 
+    return bgr8_to_linear_rgb_for_tracking(_read_bgr8(image_path))
+
+
+def _read_bgr8(image_path: Path) -> np.ndarray:
     if image_path.suffix.lower() not in IMAGE_SUFFIXES:
         raise ValueError(f"不支持的图像格式: {image_path.suffix or '(无扩展名)'}")
     image_bgr = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
     if image_bgr is None:
         raise ValueError(f"无法读取图像: {image_path}")
-    return bgr8_to_linear_rgb(image_bgr)
+    return image_bgr
+
+
+def load_linear_image_for_tracking(path: str | Path) -> tuple[np.ndarray, np.ndarray | None]:
+    """Keep legacy BGR8 pixels for marker tracking while decoding linear RGB."""
+    image_path = Path(path).expanduser()
+    if image_path.suffix.lower() == ".npz":
+        return load_linear_image(image_path), None
+    encoded = _read_bgr8(image_path)
+    return bgr8_to_linear_rgb_for_tracking(encoded), encoded
 
 
 def save_linear_image(path: str | Path, linear_rgb: np.ndarray) -> Path:

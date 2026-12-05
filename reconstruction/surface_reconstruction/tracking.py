@@ -5,7 +5,7 @@ from itertools import combinations
 import cv2
 import numpy as np
 
-from utils.image_io import linear_rgb_to_tracking_bgr8, validate_linear_rgb
+from utils.image_io import validate_linear_rgb
 from scipy.optimize import linear_sum_assignment
 try:
     from . import markers as detector
@@ -14,8 +14,10 @@ except ImportError:  # Direct execution from this directory.
 
 
 def detect_candidates(gray):
-    region = detector.find_inner_region(gray)
-    centers, _, diagnostics = detector.detect_cross_centers(gray, region.roi)
+    component_cache = detector._ComponentAnalysis(gray)
+    region = detector.find_inner_region(gray, component_cache=component_cache)
+    centers, _, diagnostics = detector._detect_components(
+        gray, region.roi, component_cache=component_cache)
     centers, _ = detector.filter_centers_by_mask(
         centers, diagnostics, region.marker_mask
     )
@@ -96,17 +98,16 @@ class TrackingSeed:
 
     @classmethod
     def build(cls, frame_linear_rgb, ids, xy, direction="auto", region=None,
-              *, tracking_bgr=None, tracking_gray=None):
+              *, tracking_bgr=None, tracking_gray=None, frame_cache=None):
         frame_linear_rgb = validate_linear_rgb(frame_linear_rgb)
-        if tracking_bgr is None:
-            tracking_bgr = linear_rgb_to_tracking_bgr8(frame_linear_rgb)
+        frame_cache = detector._resolve_frame_cache(frame_linear_rgb, tracking_bgr, frame_cache)
         if region is None:
-            gray, region = detector.find_tracking_region(tracking_bgr)
+            gray, region = detector.find_tracking_region(frame_cache.tracking_bgr, frame_cache=frame_cache)
         else:
-            gray = cv2.cvtColor(tracking_bgr, cv2.COLOR_BGR2GRAY) if tracking_gray is None else tracking_gray
+            gray = frame_cache.gray if tracking_gray is None else tracking_gray
         rows, cols = require_regular_template(ids, xy)
         roi = region.roi
-        centers, _, diagnostics = detector.detect_cross_centers(gray, roi)
+        centers, _, diagnostics = detector.detect_cross_centers(gray, roi, frame_cache=frame_cache)
         centers, _ = detector.filter_centers_by_mask(
             centers, diagnostics, region.marker_mask
         )
@@ -190,18 +191,24 @@ def _grid_period_shifts(positions, pitch):
     lengths = np.linalg.norm(offsets, axis=1)
     offsets = offsets[(lengths > 0.7 * pitch) & (lengths < 2.5 * pitch)]
     offsets = offsets[np.argsort(np.linalg.norm(offsets, axis=1))]
-    centers, counts = [], []
+    native = detector._marker_native.cluster_offsets(offsets, 0.2 * pitch)
+    if native is not None:
+        return native
+    centers = np.empty((len(offsets), 2), dtype=offsets.dtype)
+    counts = np.zeros(len(offsets), dtype=np.int64)
+    center_count = 0
     for offset in offsets:
-        if centers:
-            distances = np.linalg.norm(np.asarray(centers) - offset, axis=1)
+        if center_count:
+            distances = np.linalg.norm(centers[:center_count] - offset, axis=1)
             nearest = int(np.argmin(distances))
             if distances[nearest] < 0.2 * pitch:
                 counts[nearest] += 1
-                centers[nearest] += (offset - centers[nearest]) / counts[nearest]
+                centers[nearest] += (offset - centers[nearest]) / int(counts[nearest])
                 continue
-        centers.append(offset.copy())
-        counts.append(1)
-    return [center for center, count in zip(centers, counts) if count >= 3]
+        centers[center_count] = offset
+        counts[center_count] = 1
+        center_count += 1
+    return [centers[i].copy() for i in range(center_count) if counts[i] >= 3]
 
 
 def _match_partial_grid(anchor, candidates, pitch, grid_steps):
@@ -234,15 +241,22 @@ def _match_partial_grid(anchor, candidates, pitch, grid_steps):
     return pixels, valid
 
 
-def _still_candidates(tracking_bgr, roi, pitch):
+def _still_candidates(tracking_bgr, roi, pitch, *, frame_cache=None):
     """Supplement gray detections with distinct maximum-channel detections."""
-    gray = cv2.cvtColor(tracking_bgr, cv2.COLOR_BGR2GRAY)
-    centers, _, _ = detector.detect_cross_centers(gray, roi)
-    additional, _, _ = detector.detect_cross_centers(tracking_bgr.max(axis=2), roi)
-    merged = list(centers)
+    frame_cache = detector._resolve_frame_cache(None, tracking_bgr, frame_cache)
+    centers, _, _ = detector.detect_cross_centers(frame_cache.gray, roi, frame_cache=frame_cache)
+    additional, _, _ = detector.detect_cross_centers(
+        frame_cache.strongest_channel, roi, frame_cache=frame_cache)
+    threshold = 0.2 * pitch
+    if len(centers) and len(additional):
+        distances = np.linalg.norm(centers[None, :, :] - additional[:, None, :], axis=2)
+        additional = additional[np.min(distances, axis=1) > threshold]
+    appended = []
     for center in additional:
-        if not merged or np.min(np.linalg.norm(np.asarray(merged) - center, axis=1)) > 0.2 * pitch:
-            merged.append(center)
+        if not appended or np.min(np.linalg.norm(np.asarray(appended) - center, axis=1)) > threshold:
+            appended.append(center)
+    merged = list(centers)
+    merged.extend(appended)
     return np.asarray(merged, dtype=float).reshape(-1, 2)
 
 
@@ -252,7 +266,8 @@ def _grid_axes(pixels, rows, cols):
 
 
 def match_still_markers(frame_linear_rgb, reference_pixels, ids, *, reference_surface_mask,
-                        tracking_bgr=None, template_xy=None, row_direction="auto", region=None):
+                        tracking_bgr=None, template_xy=None, row_direction="auto", region=None,
+                        frame_cache=None):
     """Match a still image to reference IDs using detected marker centers.
 
     ``frame_linear_rgb`` is H x W x 3 linear RGB, ``reference_pixels`` is
@@ -263,22 +278,29 @@ def match_still_markers(frame_linear_rgb, reference_pixels, ids, *, reference_su
     Invalid returned pixels are NaN.
     """
     frame_linear_rgb = validate_linear_rgb(frame_linear_rgb)
+    frame_cache = detector._resolve_frame_cache(frame_linear_rgb, tracking_bgr, frame_cache)
+    if frame_cache.gray.shape != frame_linear_rgb.shape[:2]:
+        raise ValueError("Tracking image dimensions must match the frame")
+    return match_still_markers_from_cache(
+        frame_cache, reference_pixels, ids, reference_surface_mask=reference_surface_mask,
+        template_xy=template_xy, row_direction=row_direction, region=region)
+
+
+def match_still_markers_from_cache(frame_cache, reference_pixels, ids, *, reference_surface_mask,
+                                   template_xy=None, row_direction="auto", region=None):
+    """Match a cached BGR frame to the still reference marker IDs."""
     reference_pixels = np.asarray(reference_pixels, dtype=float)
     ids = np.asarray(ids)
     if (ids.ndim != 1 or reference_pixels.shape != (len(ids), 2)
             or len(ids) < 2 or len(np.unique(ids)) != len(ids)
             or not np.isfinite(reference_pixels).all()):
         raise ValueError("Reference markers require distinct IDs and finite N x 2 pixels")
-    if tracking_bgr is None:
-        tracking_bgr = linear_rgb_to_tracking_bgr8(frame_linear_rgb)
-    gray = cv2.cvtColor(tracking_bgr, cv2.COLOR_BGR2GRAY)
-    if gray.shape != frame_linear_rgb.shape[:2]:
-        raise ValueError("Tracking image dimensions must match the frame")
+    gray = frame_cache.gray
     reference_surface_mask = np.asarray(reference_surface_mask, dtype=bool)
     if reference_surface_mask.shape != gray.shape:
         raise ValueError("Reference rubber mask must match the image size")
     if region is None:
-        _, region = detector.find_tracking_region(tracking_bgr)
+        _, region = detector.find_tracking_region(frame_cache.tracking_bgr, frame_cache=frame_cache)
     rx, ry, rw, rh = cv2.boundingRect(reference_surface_mask.astype(np.uint8))
     x, y, w, h = cv2.boundingRect(region.mask.astype(np.uint8))
     if min(rw, rh, w, h) < 2:
@@ -292,7 +314,7 @@ def match_still_markers(frame_linear_rgb, reference_pixels, ids, *, reference_su
     pitch = float(np.median(distances.min(axis=1)))
     if pitch <= 0 or not np.isfinite(pitch):
         raise ValueError("Reference marker positions must be distinct")
-    candidates = _still_candidates(tracking_bgr, roi, pitch)
+    candidates = _still_candidates(frame_cache.tracking_bgr, roi, pitch, frame_cache=frame_cache)
     x, y = np.rint(candidates).astype(int).T
     candidates = candidates[region.marker_mask[y, x]]
     grid_steps = _grid_period_shifts(anchor, pitch)
@@ -347,12 +369,11 @@ class MarkerTracker:
         self.gate_fraction = gate_fraction
         self.failure_count = 0
 
-    def update(self, image_linear_rgb, *, tracking_bgr=None, tracking_gray=None):
+    def update(self, image_linear_rgb, *, tracking_bgr=None, tracking_gray=None, frame_cache=None):
         """Track IDs from one linear-RGB frame using BT.709 detector values."""
         image_linear_rgb = validate_linear_rgb(image_linear_rgb)
-        if tracking_bgr is None:
-            tracking_bgr = linear_rgb_to_tracking_bgr8(image_linear_rgb)
-        gray = cv2.cvtColor(tracking_bgr, cv2.COLOR_BGR2GRAY) if tracking_gray is None else tracking_gray
+        frame_cache = detector._resolve_frame_cache(image_linear_rgb, tracking_bgr, frame_cache)
+        gray = frame_cache.gray if tracking_gray is None else tracking_gray
         if gray.shape != self.seed.gray.shape:
             raise ValueError("Frame resolution changed; reinitialize with matching calibration")
         n = len(self.positions)
@@ -366,7 +387,7 @@ class MarkerTracker:
             int
         )
         roi = (*lo, *(hi - lo))
-        candidates, _, _ = detector.detect_cross_centers(gray, roi)
+        candidates, _, _ = detector.detect_cross_centers(gray, roi, frame_cache=frame_cache)
         active = np.flatnonzero(self.valid)
         predicted = self.positions.copy()
         reliable = np.zeros(n, bool)

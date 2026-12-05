@@ -396,8 +396,8 @@ def main(argv=None) -> int:
     if unconverged:
         options = report['depth_scan_options']
         print(f'深度扫描配置：step_mm={options["step_mm"]}, min_fit_points={options["min_fit_points"]}, '
-              f'stable_steps={options["stable_steps"]}, rmse_atol_mm={options["rmse_atol_mm"]}, '
-              f'rmse_rtol={options["rmse_rtol"]}')
+              f'stable_steps={options["stable_steps"]}, '
+              f'center_drift_tol_mm={options["center_drift_tol_mm"]}')
     print(f'全部产物：{report["output_dir"]}')
     return 0 if report['state'] == 'complete' else 1
 

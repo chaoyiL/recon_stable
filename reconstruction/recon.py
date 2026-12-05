@@ -28,6 +28,7 @@ def main() -> None:
     add_reconstruction_arguments(parser)
     parser.add_argument('--material-grid', help='覆盖所选法向模型配套的材料网格或完整参考弧长图')
     parser.add_argument('--calibration', help='覆盖所选法向标定模型')
+    parser.add_argument('--fast-output', action='store_true', help='写入未压缩 NPZ，跳过 PNG 导出')
     parser.add_argument('--output', help='结果 NPZ；默认保存到 reconstruction.output_dir/pc，预览 PNG 保存到 assets/reconstruction/pics')
     args = parser.parse_args()
     result, output = reconstruct_image(
@@ -36,6 +37,9 @@ def main() -> None:
         output=args.output,
         lsmr_atol=args.lsmr_atol, lsmr_btol=args.lsmr_btol,
         lsmr_max_iterations=args.lsmr_max_iterations)
+    if args.fast_output:
+        save_reconstruction_result(result, output, show=args.show, compressed=False)
+        return
     preview_output = PREVIEW_DIRECTORY / f'{output.stem}.png'
     config_path = Path(args.config).expanduser().resolve()
     if args.reference_image is not None:

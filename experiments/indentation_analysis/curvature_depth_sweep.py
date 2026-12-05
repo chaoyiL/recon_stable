@@ -493,7 +493,7 @@ def _depth_report(rows: list[dict], contacts: list[dict], *, options: DepthScanO
         fitting='independent fixed-radius equal-weight radial least squares at each depth',
         selection='all saved candidate points within depth range; nested subsets',
         rmse_definition='sqrt(mean((norm(P_i-C_d)-R)^2)) on the included points',
-        convergence='first regular window of successful fits with newly added points and stable RMSE',
+        convergence='first regular window of successful fits with newly added points and stable 3D center',
         step_mm=options.step_mm, min_fit_points=min_fit_points,
         convergence_options=asdict(options),
         plot_depth_limits_mm=depth_limits, contacts=contacts, samples=rows,

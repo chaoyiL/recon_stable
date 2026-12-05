@@ -16,8 +16,7 @@ indentation_analysis:
     step_mm: 0.02
     min_fit_points: 100
     stable_steps: 5
-    rmse_atol_mm: 0.005
-    rmse_rtol: 0.01
+    center_drift_tol_mm: 0.025
 ```
 
 半径列表长度须与 `--count` 一致，各值为有限正数。默认在输入文件旁生成 `<文件名>_analysis/`。通过 `--config` 指定配置，或用 `--radii-mm` 临时指定半径：
@@ -36,14 +35,13 @@ uv run python -m experiments.indentation_analysis /path/to/result.npz \
 
 每个区域从最深候选点开始，以 `step_mm` 向浅处扩展点集。每层在全部当前深度点上固定真实半径 R，等权最小化径向残差 `||P-C||-R`，独立求解球心 C。拟合最少点数由 `depth_scan.min_fit_points` 配置。
 
-连续 `stable_steps` 次扩展形成 `stable_steps + 1` 帧窗口。要求每帧拟合成功、每步新增点、深度步长完整，且窗口满足：
+连续 `stable_steps` 次扩展形成 `stable_steps + 1` 帧窗口。要求每帧拟合成功、每步新增点、深度步长完整，且窗口内各层三维球心 $C_k$ 相对窗口均值 $\bar{C}$ 的最大漂移满足：
 
 $$
-\max(\mathrm{RMSE})-\min(\mathrm{RMSE})
-\le \max(\texttt{rmse\_atol\_mm},\ \operatorname{mean}(\mathrm{RMSE})\,\texttt{rmse\_rtol}).
+\max_k \|C_k - \bar{C}\|_2 \le \texttt{center\_drift\_tol\_mm}.
 $$
 
-项目配置使用连续 5 次扩展、6 帧窗口，绝对容差 0.005 mm、相对容差 1%。当前绝对容差覆盖 `1b` 的 25 组图像/LUT 扫描。首次满足条件时，采用窗口末帧的球心、深度点集、RMSE 和 `MSE=RMSE²`，MSE 单位为 mm²。拟合失败、点集重复或末尾短步会中断连续计数。
+项目配置使用连续 5 次扩展、6 帧窗口，球心最大漂移容差为 0.025 mm。首次满足条件时，采用窗口末帧的球心、深度点集、RMSE 和 `MSE=RMSE²`，MSE 单位为 mm²。拟合失败、点集重复或末尾短步会中断连续计数。
 
 扫描到全候选范围仍未收敛时，状态为 `depth_not_converged`，最终球心、RMSE 和 MSE 为 `null`，完整扫描曲线继续保存。阈值保持配置值，由使用者调整后重算。配置中的深度参数随分析报告保存。
 

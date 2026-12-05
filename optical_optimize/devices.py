@@ -7,7 +7,8 @@ import cv2
 import numpy as np
 import serial
 
-from hardware.led_protocol import BAUD, LedLayout, LedSettings, default_colors, encode_frame
+from hardware.led_protocol import LedLayout, LedSettings, default_colors, encode_frame
+from hardware.led_transport import open_strip, send_frame
 from utils.camera import open_camera
 from utils.color_difference import bgr8_to_linear_rgb
 from utils.config import CameraConfig
@@ -22,24 +23,10 @@ def configured_pwm(settings: LedSettings) -> np.ndarray:
     return np.frombuffer(frame[4 + 3 * layout.skip:-1], dtype=np.uint8).reshape(-1, 3).astype(int)
 
 
-@contextmanager
-def open_strip(port: str):
-    """Wait for Arduino startup before sending the first frame."""
-    with serial.Serial(port, BAUD, timeout=1, write_timeout=1, exclusive=True) as device:
-        time.sleep(2)
-        yield device
-
-
 def send_pwm(device: serial.Serial, layout: LedLayout, pwm: np.ndarray) -> None:
     """Send an active-LED N×3 integer PWM table and require a firmware ACK."""
     colors = [(*rgb, 100) for rgb in pwm.tolist()]
-    packet = encode_frame(layout, colors)
-    device.reset_input_buffer()
-    if device.write(packet) != len(packet):
-        raise RuntimeError("灯带串口发送了不完整的数据帧")
-    ack = device.read(1)
-    if ack != b"K":
-        raise RuntimeError(f"灯带未确认刷新，串口应答 {ack!r}")
+    send_frame(device, encode_frame(layout, colors))
 
 
 @contextmanager

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass, fields
 from numbers import Real
 
@@ -12,21 +13,24 @@ from .geometry import SphereFit, fit_sphere
 
 @dataclass(frozen=True)
 class DepthScanOptions:
-    """Step and consecutive-RMSE stability requirements, in millimetres."""
+    """Step and consecutive 3D center-stability requirements, in millimetres.
+
+    A consecutive window of ``stable_steps + 1`` regularly spaced, expanding
+    fits converges when the maximum 3D center deviation from the window mean
+    is at most ``center_drift_tol_mm``.
+    """
 
     step_mm: float = .02
     min_fit_points: int = 100
     stable_steps: int = 5
-    rmse_atol_mm: float = .001
-    rmse_rtol: float = .01
+    center_drift_tol_mm: float = .025
 
     def __post_init__(self) -> None:
-        for name, allow_zero in (('step_mm', False), ('rmse_atol_mm', True),
-                                 ('rmse_rtol', True)):
+        for name in ('step_mm', 'center_drift_tol_mm'):
             value = getattr(self, name)
             if (isinstance(value, (bool, np.bool_)) or not isinstance(value, Real)
-                    or not np.isfinite(value) or value < 0 or (not allow_zero and value == 0)):
-                raise ValueError(f'{name} must be finite and {"nonnegative" if allow_zero else "positive"}')
+                    or not np.isfinite(value) or value <= 0):
+                raise ValueError(f'{name} must be finite and strictly positive')
             object.__setattr__(self, name, float(value))
         for name, minimum in (('min_fit_points', 4), ('stable_steps', 1)):
             value = getattr(self, name)
@@ -68,6 +72,22 @@ class DepthConvergence:
     samples: list[DepthSample]
     sample: DepthSample | None
     status: str
+
+
+@dataclass(frozen=True)
+class DepthWindowCheck:
+    """Convergence test at the current depth, following the actual window resets."""
+
+    consecutive_levels: int
+    reset_reason: str | None = None
+    center_drift_mm: float | None = None
+    center_drift_tol_mm: float | None = None
+
+    @property
+    def converged(self) -> bool:
+        return (self.center_drift_mm is not None
+                and self.center_drift_tol_mm is not None
+                and self.center_drift_mm <= self.center_drift_tol_mm)
 
 
 def _scan_depths(points: np.ndarray, displacement: np.ndarray, baseline_normals: np.ndarray,
@@ -138,43 +158,90 @@ class _ConvergenceTracker:
         self.window: deque[DepthSample] = deque(maxlen=options.stable_steps + 1)
         self.previous: DepthSample | None = None
 
-    def add(self, sample: DepthSample) -> bool:
+    def add(self, sample: DepthSample) -> DepthWindowCheck:
         window, previous, options = self.window, self.previous, self.options
         if sample.fit is None or sample.sample_count < options.min_fit_points:
             window.clear()
             self.previous = None
-            return False
+            return DepthWindowCheck(0, 'insufficient_points' if sample.sample_count < options.min_fit_points
+                                    else 'fit_failed')
         regular = (previous is not None and np.isclose(
             sample.depth_mm - previous.depth_mm, options.step_mm,
             rtol=1e-10, atol=np.finfo(float).eps * max(1., abs(sample.depth_mm))))
-        if previous is None or not regular or sample.sample_count <= previous.sample_count:
+        reset_reason = None
+        if previous is not None:
+            if not regular:
+                reset_reason = 'irregular_depth_step'
+            elif sample.sample_count <= previous.sample_count:
+                reset_reason = 'points_not_added'
+        if reset_reason is not None:
             window.clear()
         window.append(sample)
         self.previous = sample
         if len(window) == options.stable_steps + 1:
-            rms = np.array([item.fit.radial_rms_mm for item in window])
-            tolerance = max(options.rmse_atol_mm, float(rms.mean()) * options.rmse_rtol)
-            return float(rms.max() - rms.min()) <= tolerance
-        return False
+            centers = np.stack([item.fit.center_xyz_mm for item in window])
+            center_drift = float(np.max(np.linalg.norm(centers - centers.mean(axis=0), axis=1)))
+            return DepthWindowCheck(
+                len(window),
+                center_drift_mm=center_drift,
+                center_drift_tol_mm=options.center_drift_tol_mm,
+            )
+        return DepthWindowCheck(len(window), reset_reason)
+
+
+def select_fallback_sample(
+    samples: Sequence[DepthSample],
+    options: DepthScanOptions,
+) -> tuple[DepthSample | None, str]:
+    """Select the best non-converged depth sample by minimum 3D center drift.
+
+    When at least one full consecutive window of ``stable_steps + 1`` regularly
+    spaced expanding fits exists, returns the end sample of the window with the
+    smallest 3D center drift and method ``'minimum_center_drift'``. When no
+    complete window exists, returns the fitted sample meeting
+    ``options.min_fit_points`` with lowest radial RMSE and method
+    ``'minimum_scan_rmse'``.
+    """
+    fitted = [sample for sample in samples
+              if sample.fit is not None and sample.sample_count >= options.min_fit_points]
+    if not fitted:
+        return None, 'no_fitted_samples'
+    tracker = _ConvergenceTracker(options)
+    candidates: list[tuple[float, DepthSample]] = []
+    for sample in samples:
+        check = tracker.add(sample)
+        if check.center_drift_mm is not None:
+            candidates.append((check.center_drift_mm, sample))
+    if candidates:
+        best_sample = min(candidates, key=lambda item: item[0])[1]
+        return best_sample, 'minimum_center_drift'
+    best = min(fitted, key=lambda sample: sample.fit.radial_rms_mm)
+    return best, 'minimum_scan_rmse'
+
+
+def check_depth_windows(samples: list[DepthSample], *, options: DepthScanOptions) -> list[DepthWindowCheck]:
+    """Replay the operational convergence checks for already fitted depth levels."""
+    tracker = _ConvergenceTracker(options)
+    return [tracker.add(sample) for sample in samples]
 
 
 def find_convergence(samples: list[DepthSample], *,
                      options: DepthScanOptions) -> DepthSample | None:
     """Find the first stable level in an already computed depth scan."""
     tracker = _ConvergenceTracker(options)
-    return next((sample for sample in samples if tracker.add(sample)), None)
+    return next((sample for sample in samples if tracker.add(sample).converged), None)
 
 
 def scan_until_converged(points: np.ndarray, displacement: np.ndarray,
                          baseline_normals: np.ndarray, radius_mm: float, *,
                          options: DepthScanOptions) -> DepthConvergence:
-    """Stop at the first stable run of expanding, regularly spaced fit subsets.
+    """Stop at the first center-stable run of expanding, regularly spaced fit subsets.
 
     A window contains ``stable_steps + 1`` successful fits; each adjacent pair
-    must add at least one point. Its RMSE range must be at most the larger of
-    the absolute tolerance and the relative tolerance times the window mean.
-    Failed fits and repeated subsets reset the run. A final fractional step is
-    recorded but cannot extend a run of regular steps.
+    must add at least one point. The maximum 3D center deviation from the
+    window mean must be at most ``center_drift_tol_mm``. Failed fits and
+    repeated subsets reset the run. A final fractional step is recorded but
+    cannot extend a run of regular steps.
     """
     tracker = _ConvergenceTracker(options)
     samples: list[DepthSample] = []
@@ -182,6 +249,6 @@ def scan_until_converged(points: np.ndarray, displacement: np.ndarray,
                                step_mm=options.step_mm,
                                min_fit_points=options.min_fit_points):
         samples.append(sample)
-        if tracker.add(sample):
+        if tracker.add(sample).converged:
             return DepthConvergence(samples, sample, 'converged')
     return DepthConvergence(samples, None, 'not_converged')

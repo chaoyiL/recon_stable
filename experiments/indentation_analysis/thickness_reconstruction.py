@@ -138,8 +138,9 @@ class Study:
             trusted_no_contact_confidence=settings.trusted_no_contact_confidence,
             displacement_zero_lambda_per_mm2=(settings.displacement_zero_lambda_per_mm2
                                              if settings.no_contact_constraints_enabled else 0.),
+            screened_poisson_lambda_per_mm2=settings.screened_poisson_lambda_per_mm2,
             lsmr_atol=settings.lsmr_atol, lsmr_btol=settings.lsmr_btol,
-            lsmr_max_iterations=settings.lsmr_max_iterations)
+            lsmr_max_iterations=settings.lsmr_max_iterations, linear_solver=settings.linear_solver)
         lo, hi = self.template_xy_mm.min(axis=0), self.template_xy_mm.max(axis=0)
         extrapolated = np.any((grid.parameters < lo) | (grid.parameters > hi), axis=-1)
         result = replace(result, contact_offset_mm=offset,
@@ -172,15 +173,17 @@ def prepare_study(config_path: str | Path, image_path: str | Path, reference_pat
     reference_bgr = linear_rgb_to_tracking_bgr8(reference)
     sizes = marker_reference_sizes(reference, reference_fit['tracking']['pixels'], tracking_bgr=reference_bgr)
     reference_marker_mask = build_marker_image_mask(
-        reference, reference_fit['tracking']['pixels'], reference_fit['tracking']['valid'], sizes,
-        tracking_bgr=reference_bgr)
+        reference, reference_fit['tracking']['pixels'],
+        reference_fit.get('marker_fit_valid', reference_fit['tracking']['valid']), sizes,
+        tracking_bgr=reference_bgr, fallback_pixels=reference_fit.get('projected_marker_pixels'))
     session.model.reset()  # Retain marker IDs seeded from the reference image.
     current_fit = _fit_frame(session, image, 'current image')
     current_marker = BicubicSurfaceAdapter(session.model, current_fit['coefficients'])
     current_bgr = linear_rgb_to_tracking_bgr8(image)
     current_marker_mask = build_marker_image_mask(
-        image, current_fit['tracking']['pixels'], current_fit['tracking']['valid'], sizes,
-        tracking_bgr=current_bgr)
+        image, current_fit['tracking']['pixels'],
+        current_fit.get('marker_fit_valid', current_fit['tracking']['valid']), sizes,
+        tracking_bgr=current_bgr, fallback_pixels=current_fit.get('projected_marker_pixels'))
     camera = CameraModel(session.camera, session.distortion, reference.shape[:2])
     artifacts = load_batch_calibrations(config)
     models: dict[str, FrozenCalibration] = {}
@@ -222,7 +225,7 @@ def prepare_study(config_path: str | Path, image_path: str | Path, reference_pat
                 'zero_color_inner_radius', 'zero_color_outer_radius',
                 'zero_color_negative_inner_radius', 'zero_color_negative_outer_radius',
                 'no_contact_constraints_enabled', 'trusted_no_contact_confidence',
-                'displacement_zero_lambda_per_mm2')},
+                'displacement_zero_lambda_per_mm2', 'screened_poisson_lambda_per_mm2')},
             model_metadata=deepcopy(calibration.metadata),
         )
     shapes = {item.grid.parameters.shape[:2] for item in models.values()}

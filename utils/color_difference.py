@@ -10,6 +10,25 @@ import numpy as np
 
 
 CAMERA_RGB_TRANSFER_FUNCTION = "bt709"
+RGB_RESIDUAL_ALIGNMENT_KEY = "rgb_residual_alignment"
+RAW_RESIDUAL_ALIGNMENT = "none"
+_ENCODED_RGB_LEVELS = np.arange(256, dtype=np.float32) / 255.0
+_LINEAR_RGB_LEVELS = np.where(
+    _ENCODED_RGB_LEVELS < 0.081,
+    _ENCODED_RGB_LEVELS / 4.5,
+    ((_ENCODED_RGB_LEVELS + 0.099) / 1.099) ** (1.0 / 0.45),
+)
+
+
+def residual_alignment(metadata: Mapping[str, object]) -> str:
+    """Validate that an artifact uses raw signed RGB residuals without frame-median subtraction."""
+    alignment = metadata.get(RGB_RESIDUAL_ALIGNMENT_KEY, RAW_RESIDUAL_ALIGNMENT)
+    if alignment != RAW_RESIDUAL_ALIGNMENT:
+        raise ValueError(
+            f"Unsupported {RGB_RESIDUAL_ALIGNMENT_KEY}: {alignment!r}; "
+            f"pipeline uses raw RGB residuals ({RAW_RESIDUAL_ALIGNMENT!r})"
+        )
+    return RAW_RESIDUAL_ALIGNMENT
 
 
 def require_camera_rgb_transfer(metadata: Mapping[str, object], source: str) -> None:
@@ -32,12 +51,7 @@ def bgr8_to_linear_rgb(image_bgr: np.ndarray) -> np.ndarray:
     values = np.asarray(image_bgr)
     if values.ndim != 3 or values.shape[-1] != 3 or values.dtype != np.uint8:
         raise ValueError("image_bgr 必须是 HxWx3 uint8")
-    encoded_rgb = values[..., ::-1].astype(np.float32) / 255.0
-    return np.where(
-        encoded_rgb < 0.081,
-        encoded_rgb / 4.5,
-        ((encoded_rgb + 0.099) / 1.099) ** (1.0 / 0.45),
-    ).astype(np.float32)
+    return _LINEAR_RGB_LEVELS[values[..., ::-1]]
 
 
 def signed_color_difference(

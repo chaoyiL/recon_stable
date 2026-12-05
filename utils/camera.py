@@ -16,6 +16,7 @@ def open_camera(
     *,
     fourcc: str | None = None,
     backlight_compensation: float | None = None,
+    auto_exposure: bool = False,
 ) -> cv2.VideoCapture:
     """打开 V4L2 相机并设置请求的采集格式、曝光和白平衡。"""
     cap = cv2.VideoCapture(device, cv2.CAP_V4L2)
@@ -53,15 +54,24 @@ def open_camera(
                     f"请求={backlight_compensation}，回读={actual_backlight}")
 
         # V4L2: 1=手动曝光，3=光圈优先自动曝光。
-        if not cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1):
-            raise RuntimeError("相机驱动拒绝切换到手动曝光")
-        actual_auto_exposure = float(cap.get(cv2.CAP_PROP_AUTO_EXPOSURE))
-        if not math.isfinite(actual_auto_exposure) or actual_auto_exposure != 1:
-            raise RuntimeError(
-                "手动曝光模式设置未生效："
-                f"请求=1，回读={actual_auto_exposure}")
-        if not cap.set(cv2.CAP_PROP_EXPOSURE, exposure):
-            raise RuntimeError(f"相机驱动拒绝设置曝光值 {exposure}")
+        if auto_exposure:
+            if not cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 3):
+                raise RuntimeError("相机驱动拒绝切换到自动曝光")
+            actual_auto_exposure = float(cap.get(cv2.CAP_PROP_AUTO_EXPOSURE))
+            if not math.isfinite(actual_auto_exposure) or actual_auto_exposure != 3:
+                raise RuntimeError(
+                    "自动曝光模式设置未生效："
+                    f"请求=3，回读={actual_auto_exposure}")
+        else:
+            if not cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1):
+                raise RuntimeError("相机驱动拒绝切换到手动曝光")
+            actual_auto_exposure = float(cap.get(cv2.CAP_PROP_AUTO_EXPOSURE))
+            if not math.isfinite(actual_auto_exposure) or actual_auto_exposure != 1:
+                raise RuntimeError(
+                    "手动曝光模式设置未生效："
+                    f"请求=1，回读={actual_auto_exposure}")
+            if not cap.set(cv2.CAP_PROP_EXPOSURE, exposure):
+                raise RuntimeError(f"相机驱动拒绝设置曝光值 {exposure}")
 
         # 固定焦相机通常返回 false；支持自动对焦的相机则必须成功关闭并回读验证。
         autofocus_controlled = cap.set(cv2.CAP_PROP_AUTOFOCUS, 0)
@@ -78,13 +88,14 @@ def open_camera(
                 f"相机驱动不支持或拒绝设置白平衡色温 {white_balance_temperature} K")
         actual_auto_wb=float(cap.get(cv2.CAP_PROP_AUTO_WB))
         actual_temperature=float(cap.get(cv2.CAP_PROP_WB_TEMPERATURE))
-        actual_exposure=float(cap.get(cv2.CAP_PROP_EXPOSURE))
-        exposure_tolerance=max(1.,.1*abs(float(exposure)))
-        if not math.isfinite(actual_exposure) \
-                or abs(actual_exposure-float(exposure))>exposure_tolerance:
-            raise RuntimeError(
-                "手动曝光设置未生效："
-                f"请求={exposure}，回读={actual_exposure}")
+        if not auto_exposure:
+            actual_exposure=float(cap.get(cv2.CAP_PROP_EXPOSURE))
+            exposure_tolerance=max(1.,.1*abs(float(exposure)))
+            if not math.isfinite(actual_exposure) \
+                    or abs(actual_exposure-float(exposure))>exposure_tolerance:
+                raise RuntimeError(
+                    "手动曝光设置未生效："
+                    f"请求={exposure}，回读={actual_exposure}")
         if not math.isfinite(actual_auto_wb) or actual_auto_wb < 0 or actual_auto_wb > .5:
             raise RuntimeError(
                 f"自动白平衡未成功关闭，驱动回读值={actual_auto_wb}")

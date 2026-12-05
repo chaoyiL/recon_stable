@@ -258,7 +258,7 @@ def annotate_images(settings, *, edit=False, observed_only=False):
             final_frame = record['frame']
             final_projector = SphereSurfaceContact(final_frame.surface, final_frame.camera,
                                                    final_frame.systems.geometry)
-            # finalize_image used this converged boundary for its masks and labels.
+            # finalize_image used this contact boundary for its masks and labels.
             region.contour_px = np.asarray(record['contact_boundary_px']).tolist()
             contact_frame, projector = final_frame, final_projector
             maximum_boundary = None

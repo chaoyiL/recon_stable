@@ -1,6 +1,10 @@
-"""Camera-ray sphere intersections and cap selection, in millimetres."""
+"""Camera-ray sphere intersections, projected footprints, and cap selection."""
 from dataclasses import dataclass
+
+import cv2
 import numpy as np
+
+from utils.surface_projection import CameraModel, project_points
 
 
 @dataclass(frozen=True)
@@ -14,6 +18,37 @@ class Sphere:
             raise ValueError('A sphere requires a finite center and positive radius')
         object.__setattr__(self, 'center', center)
         object.__setattr__(self, 'radius_mm', float(self.radius_mm))
+
+
+def sphere_silhouette_uv(
+    center: np.ndarray, radius_mm: float, camera: CameraModel, count: int = 128,
+) -> np.ndarray:
+    """Project the camera-origin tangent circle of a sphere into image (u, v) pixels."""
+    distance = float(np.linalg.norm(center))
+    axis = center / distance
+    helper = np.array([1.0, 0.0, 0.0]) if abs(axis[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    e1 = np.cross(axis, helper)
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(axis, e1)
+    plane_dist = distance - radius_mm**2 / distance
+    tangent_radius = radius_mm * np.sqrt(max(1.0 - (radius_mm / distance)**2, 0.0))
+    theta = np.linspace(0.0, 2.0 * np.pi, count)
+    points = plane_dist * axis + tangent_radius * (
+        np.cos(theta)[:, None] * e1 + np.sin(theta)[:, None] * e2
+    )
+    return project_points(points, camera)[0]
+
+
+def sphere_projection_distance_px(sphere: Sphere, camera: CameraModel) -> np.ndarray:
+    """Return the H×W Euclidean distance to the filled sphere silhouette, in original image pixels."""
+    if sphere.center[2] <= sphere.radius_mm:
+        raise ValueError('Sphere must be in front of the camera')
+    silhouette = sphere_silhouette_uv(sphere.center, sphere.radius_mm, camera)
+    footprint = np.zeros(camera.image_shape, np.uint8)
+    cv2.fillPoly(footprint, [np.rint(silhouette).astype(np.int32)], 1)
+    if not footprint.any():
+        raise ValueError('Sphere silhouette does not intersect the image')
+    return cv2.distanceTransform(1 - footprint, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
 
 
 def intersect_sphere_rays(ray_origins, ray_directions, sphere):

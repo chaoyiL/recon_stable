@@ -12,7 +12,9 @@ import sys
 import cv2
 import numpy as np
 
+from hardware.led_presets import load_led_preset, resolve_lightfield
 from hardware.led_protocol import LedLayout, LedSettings
+from hardware.led_transport import apply_lightfield
 from optical_optimize.devices import (
     camera_readback,
     camera_session,
@@ -29,6 +31,8 @@ from utils.image_io import linear_rgb_to_tracking_bgr8, load_linear_image, save_
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config.yaml"
 DEFAULT_REFERENCE = ROOT / "assets" / "reference_flat.npz"
+ACQUISITIONS = Path(__file__).with_name("assets") / "acquisitions"
+RUNS = Path(__file__).with_name("runs")
 Measure = Callable[[np.ndarray], tuple[np.ndarray, np.ndarray]]
 
 
@@ -42,19 +46,16 @@ def save_preset(path: Path, layout: LedLayout, pwm: np.ndarray) -> None:
 
 
 def load_preset(path: Path, layout: LedLayout) -> np.ndarray:
-    preset = json.loads(path.read_text(encoding="utf-8"))
-    if preset.get("format_version") != 1 or preset.get("layout") != asdict(layout):
-        raise ValueError("灯光预设的版本或灯珠布局与当前配置不一致")
-    pwm = np.asarray(preset["pwm_rgb"])
-    if pwm.shape != (layout.active_count, 3) or pwm.dtype.kind not in "iu":
-        raise ValueError("灯光预设需要为每颗有效灯珠保存三个整数 PWM 值")
-    if np.any(pwm < 0) or np.any(pwm > 255):
-        raise ValueError("预设 PWM 超出 0–255")
-    return pwm.astype(int)
+    preset = load_led_preset(path)
+    if preset.layout != layout:
+        raise ValueError("灯光预设的灯珠布局与当前配置不一致")
+    return np.asarray(preset.colors, dtype=int)[:, :3]
 
 
-def archive_frame(out: Path, name: str, image: np.ndarray) -> None:
+def archive_frame(out: Path, name: str, image: np.ndarray, *, preview: bool = False) -> None:
     save_linear_image(out / f"{name}.npz", image)
+    if not preview:
+        return
     path = out / f"{name}.png"
     if not cv2.imwrite(str(path), linear_rgb_to_tracking_bgr8(image)):
         raise OSError(f"预览文件写入失败：{path}")
@@ -66,19 +67,23 @@ def load_camera_settings(config: Path, device: int | None) -> CameraConfig:
     return settings if device is None else replace(settings, device=device)
 
 
-def create_run(output: Path | None) -> Path:
-    out = output or Path(__file__).with_name("runs") / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+def create_run(output: Path | None, *, directory: Path = RUNS) -> Path:
+    out = output or directory / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     out.mkdir(parents=True, exist_ok=False)
     return out
 
 
 def capture_current(args) -> None:
     camera = load_camera_settings(args.config, args.camera)
-    out = create_run(args.output)
+    if not args.keep_lightfield:
+        preset = apply_lightfield(args.config, args.lightfield, port=args.port)
+        if preset is not None:
+            print(f"已加载光场 {preset.stem}")
+    out = create_run(args.output, directory=ACQUISITIONS)
     with camera_session(camera) as cap:
         frame = capture_mean(cap, args.frames, .8)
         readback = camera_readback(cap)
-    archive_frame(out, "current", frame)
+    archive_frame(out, "current", frame, preview=args.preview)
     write_json(out / "camera.json", {"requested": asdict(camera), "readback": readback})
     print(f"当前胶皮画面已保存到 {out / 'current.npz'}")
 
@@ -139,10 +144,15 @@ def measure_update(
 
 def optimize_live(args, config: Path, reference_file: Path) -> Path:
     camera = load_camera_settings(config, args.camera)
-    (led_section,) = load_config_sections(config, "led_controller")
-    settings = LedSettings.from_mapping(led_section)
-    layout = settings.layout
-    start = load_preset(args.start_preset, layout) if args.start_preset else configured_pwm(settings)
+    path, port = resolve_lightfield(config, args.start_preset)
+    if path is not None:
+        preset = load_led_preset(path)
+        layout = preset.layout
+        start = np.asarray(preset.colors, dtype=int)[:, :3]
+    else:
+        (led_section,) = load_config_sections(config, "led_controller")
+        settings = LedSettings.from_mapping(led_section)
+        layout, start = settings.layout, configured_pwm(settings)
     if start.max() > args.max_pwm:
         raise ValueError("起始灯光超过 --max-pwm；请提高上限或选择其他起始预设")
     if args.probe_step * 2 > args.max_pwm:
@@ -174,7 +184,7 @@ def optimize_live(args, config: Path, reference_file: Path) -> Path:
         write_json(out / "report.json", report)
         print(f"当前光场 RMSE {report['before']['field_rmse']:.5f}，记录写入 {out}", flush=True)
 
-        with open_strip(args.port) as device:
+        with open_strip(args.port or port) as device:
             def measure(pwm: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
                 send_pwm(device, layout, pwm)
                 frame = capture_mean(cap, args.frames, args.settle)
@@ -240,10 +250,11 @@ def optimize_live(args, config: Path, reference_file: Path) -> Path:
     report["after"] = comparison.metrics(aligned_final)
     report["preset"] = "preset.json"
     write_json(out / "report.json", report)
-    comparison.write_preview(out / "comparison.png", [
-        ("Before", aligned_before), ("Start preset", comparison.align(initial)),
-        ("After", aligned_final),
-    ])
+    if args.preview:
+        comparison.write_preview(out / "comparison.png", [
+            ("Before", aligned_before), ("Start preset", comparison.align(initial)),
+            ("After", aligned_final),
+        ])
     print(f"优化后实拍光场 RMSE {report['after']['field_rmse']:.5f}，灯光已应用", flush=True)
     return out
 
@@ -253,15 +264,20 @@ def compare_saved(args, reference_file: Path) -> None:
     images = [(path.stem, load_linear_image(path)) for path in args.images]
     comparison = Comparison.build(reference, images[0][1])
     aligned = [(label, comparison.align(image)) for label, image in images]
-    write_json(args.output / "report.json", {
+    report = {
         "reference": str(reference_file),
         "registration": comparison.registration,
         "images": [
             {"path": str(path), **comparison.metrics(image)}
             for path, (_, image) in zip(args.images, aligned)
         ],
-    })
-    comparison.write_preview(args.output / "comparison.png", aligned)
+    }
+    if args.output is None:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return
+    write_json(args.output / "report.json", report)
+    if args.preview:
+        comparison.write_preview(args.output / "comparison.png", aligned)
 
 
 def add_capture_arguments(parser: argparse.ArgumentParser) -> None:
@@ -283,34 +299,41 @@ def main() -> None:
     )
     parser.add_argument("--config", type=Path, default=CONFIG)
     commands = parser.add_subparsers(dest="command", required=True)
-    capture = commands.add_parser("capture", help="采集当前灯光下的胶皮图像")
+    capture = commands.add_parser("capture", help="加载光场预设并采集胶皮图像")
     add_capture_arguments(capture)
+    capture.add_argument("--port", help="覆盖配置中的灯带串口")
+    lightfield = capture.add_mutually_exclusive_group()
+    lightfield.add_argument("--lightfield", help="选择光场预设名称或 JSON 文件")
+    lightfield.add_argument("--keep-lightfield", action="store_true", help="使用灯带当前光场")
+    capture.add_argument("--preview", action="store_true", help="同时导出 PNG 预览")
     compare = commands.add_parser("compare", help="比较同一构型下采集的图像")
     compare.add_argument("images", type=Path, nargs="+")
     add_reference_argument(compare)
-    compare.add_argument("--output", type=Path, required=True)
+    compare.add_argument("--output", type=Path, help="将报告写到指定目录，默认打印到终端")
+    compare.add_argument("--preview", action="store_true", help="在输出目录保存对照图")
     optimize = commands.add_parser("optimize", help="逐灯测量颜色响应并应用实拍得分最低的设置")
     add_capture_arguments(optimize)
     add_reference_argument(optimize)
-    optimize.add_argument("--port", default="/dev/ttyACM0")
-    optimize.add_argument("--start-preset", type=Path)
+    optimize.add_argument("--preview", action="store_true", help="同时导出一张优化前后对照图")
+    optimize.add_argument("--port", help="覆盖配置中的灯带串口")
+    optimize.add_argument("--start-preset", help="选择光场预设名称或 JSON 文件")
     optimize.add_argument("--max-pwm", type=int, default=112)
     optimize.add_argument("--probe-step", type=int, default=36)
     optimize.add_argument("--settle", type=float, default=.15)
     optimize.add_argument("--iterations", type=int, default=8)
     apply = commands.add_parser("apply", help="把已验证的 PWM 预设重新发送到灯带")
-    apply.add_argument("preset", type=Path)
-    apply.add_argument("--port", default="/dev/ttyACM0")
+    apply.add_argument("preset", nargs="?", help="光场预设名称或 JSON 文件，省略时使用默认光场")
+    apply.add_argument("--port", help="覆盖配置中的灯带串口")
     args = parser.parse_args()
+    if args.command == "compare" and args.preview and args.output is None:
+        parser.error("compare --preview 需要用 --output 指定保存目录")
 
     try:
         if args.command == "apply":
-            (led_section,) = load_config_sections(args.config, "led_controller")
-            layout = LedSettings.from_mapping(led_section).layout
-            pwm = load_preset(args.preset, layout)
-            with open_strip(args.port) as device:
-                send_pwm(device, layout, pwm)
-            print(f"已应用 {args.preset}，灯带确认 {len(pwm)} 颗有效灯珠")
+            preset = apply_lightfield(args.config, args.preset, port=args.port)
+            if preset is None:
+                raise ValueError("请指定预设文件或配置 lightfield.default_preset")
+            print(f"已应用 {preset}，灯带确认刷新")
             return
         if args.command == "capture":
             if args.frames <= 0:

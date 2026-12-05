@@ -1,36 +1,37 @@
 """单张图片的 marker 整体拟合、参考颜色配对和局部重建。"""
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
 from utils.color_difference import CAMERA_RGB_TRANSFER_FUNCTION
-from utils.image_io import (
-    load_linear_image, linear_rgb_to_tracking_bgr8, validate_linear_rgb,
-)
-from reconstruction.get_surface import build_reconstruction_provider
+from utils.image_io import validate_linear_rgb
 from reconstruction.local_recon import (
     LocalReconstructionResult,
+    LocalReconstructionSettings,
     default_reconstruction_output,
     load_local_reconstruction_settings,
-    reconstruct_from_input,
 )
-from reconstruction.surface_reconstruction.markers import build_marker_image_mask, marker_reference_sizes
-from reconstruction.surface_reconstruction.surface import BicubicSurfaceAdapter
+from reconstruction.surface_reconstruction.markers import (
+    MarkerFrameCache, find_tracking_region,
+)
+from reconstruction.surface_reconstruction.surface import single_image_fitting
+from reconstruction.surface_reconstruction.tracking import match_still_markers_from_cache
 from utils.calibration_store import resolve_artifacts
 from utils.config import get_curvature_smoothing_half_width_mm, load_config, load_contact_surface_offset_mm
 from utils.normal_models import load_normal_model
-from utils.reconstruction_interface import MaterialCoordinateMap, load_material_coordinate_specs
+from utils.normal_mapping import NormalCalibration
+from utils.normal_mlp import MLPCalibration
+from utils.reconstruction_interface import MaterialCoordinateMap
 from utils.surface_coordinates import (
     COORDINATE_KIND, FRAME_CONVENTION, load_arclength_chart,
 )
 from utils.surface_projection import CameraModel, project_points
 from utils.surface_sampling import bilinear_sample, sample_mask_to_surface
-from utils.surface_geometry import OffsetSurface, surface_grid_curve_lengths
-from utils.surface_curvature import compute_surface_curvature
-from utils.surface_domain import DOMAIN_KIND, extend_surface
+from utils.surface_geometry import OffsetSurface
+from utils.surface_domain import DOMAIN_KIND
 
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[1] / 'config.yaml'
@@ -190,12 +191,40 @@ def make_reconstruction_input(
         contact_offset_mm=float(contact_offset_mm))
 
 
-def _fit_frame(session, image, label):
-    fitted = session.process(image)
+def _fit_frame(session, image, label, *, frame_cache=None):
+    fitted = session.process(image) if frame_cache is None else session.process(image, frame_cache=frame_cache)
     if (fitted['coefficients'] is None or fitted['inner_region'] is None
             or fitted['error'] or fitted['info']['status'] == 'ambiguous'):
         raise ValueError(f"{label}整体重建失败: {fitted['error'] or fitted['info']['status']}")
     return fitted
+
+
+def _fit_current_frame(session, image, reference_fit, *, learned_background: bool, frame_cache=None):
+    session.model.reset()
+    if not learned_background:
+        return _fit_frame(session, image, '当前图', frame_cache=frame_cache)
+    if frame_cache is None:
+        frame_cache = MarkerFrameCache.from_linear_rgb(image)
+    elif frame_cache.gray.shape != validate_linear_rgb(image).shape[:2]:
+        raise ValueError('Tracking image dimensions must match the frame')
+    _, region = find_tracking_region(frame_cache.tracking_bgr, frame_cache=frame_cache)
+    tracking = _match_current_markers(session, reference_fit, region, frame_cache)
+    return _fit_current_observations(session, reference_fit, region, tracking)
+
+
+def _match_current_markers(session, reference_fit, region, frame_cache):
+    return match_still_markers_from_cache(
+        frame_cache, reference_fit['tracking']['pixels'], session.ids,
+        reference_surface_mask=reference_fit['inner_region'].mask,
+        template_xy=session.xy, row_direction=session.row_direction, region=region,
+    )
+
+
+def _fit_current_observations(session, reference_fit, region, tracking):
+    result = session.fit_observations(tracking, prior_coefficients=reference_fit['coefficients'])
+    if result['coefficients'] is None or result['error'] or result['info']['status'] == 'ambiguous':
+        raise ValueError(f"当前图整体重建失败: {result['error'] or result['info']['status']}")
+    return dict(result, inner_region=region)
 
 
 def _configured_path(value, base, name):
@@ -205,7 +234,22 @@ def _configured_path(value, base, name):
     return path if path.is_absolute() else base / path
 
 
-def reconstruct_image(
+@dataclass(frozen=True)
+class _ImageReconstructionInputs:
+    config_path: Path
+    image_path: Path
+    reference_path: Path
+    grid_path: Path
+    output_path: Path
+    settings: LocalReconstructionSettings
+    calibration: NormalCalibration | MLPCalibration
+    match_aspect: bool
+    curvature_smoothing_half_width_mm: float
+    calibration_offset_mm: float
+    contact_offset_mm: float
+
+
+def _resolve_image_inputs(
     image_path: str | Path,
     config_path: str | Path = DEFAULT_CONFIG_PATH,
     *,
@@ -216,14 +260,8 @@ def reconstruct_image(
     lsmr_atol: float | None = None,
     lsmr_btol: float | None = None,
     lsmr_max_iterations: int | None = None,
-) -> tuple[LocalReconstructionResult, Path]:
-    """Fit both marker surfaces, offset them for sampling, and solve local displacement.
-
-    The reference initializes fixed marker IDs and supplies background colors.
-    The contact-surface baseline is the current fitted surface offset along its
-    column-by-row normal; the local displacement is measured from that surface in mm.
-    No calibration model is trained or modified by this workflow.
-    """
+    experimental_contact_offset_mm: float | None = None,
+) -> _ImageReconstructionInputs:
     config_path = Path(config_path).expanduser().resolve()
     image_path = Path(image_path).expanduser().resolve()
     config = load_config(config_path)
@@ -231,7 +269,8 @@ def reconstruct_image(
     raw = config.get('reconstruction')
     if not isinstance(raw, dict):
         raise ValueError('config.yaml 缺少 reconstruction 配置段')
-    unknown = set(raw) - {'reference_image', 'material_grid_file', 'output_dir', 'match_surface_aspect'}
+    unknown = set(raw) - {'reference_image', 'calibration_file', 'material_grid_file',
+                          'output_dir', 'match_surface_aspect'}
     if unknown:
         raise ValueError(f'Unknown reconstruction settings: {sorted(unknown)}')
     match_aspect = raw.get('match_surface_aspect', True)
@@ -239,7 +278,10 @@ def reconstruct_image(
         raise ValueError('reconstruction.match_surface_aspect 必须是布尔值')
     reference_path = (Path(reference_image).expanduser().resolve() if reference_image is not None
                       else _configured_path(raw.get('reference_image'), config_path.parent, 'reference_image'))
-    artifacts = resolve_artifacts(config_path, model_override=calibration_file,
+    model_path = calibration_file
+    if model_path is None and raw.get('calibration_file') is not None:
+        model_path = _configured_path(raw['calibration_file'], config_path.parent, 'calibration_file')
+    artifacts = resolve_artifacts(config_path, model_override=model_path,
                                   grid_override=material_grid_file)
     grid_path = artifacts.grid_file
     if grid_path is None:
@@ -263,62 +305,43 @@ def reconstruct_image(
     calibrated_reference = calibration.metadata.get('reference_image')
     if calibrated_reference is None or Path(calibrated_reference).expanduser().resolve() != reference_path.resolve():
         raise ValueError('Reconstruction reference differs from the normal model reference; rerun prepare, samples and fit')
-    image, reference = load_linear_image(image_path), load_linear_image(reference_path)
-    provider = build_reconstruction_provider(config_path)
-    session = provider.session
-    reference_fit = _fit_frame(session, reference, '参考图')
-    contact_offset_mm = load_contact_surface_offset_mm(config_path)
-    reference_marker_surface = BicubicSurfaceAdapter(session.model, reference_fit['coefficients'])
-    camera = CameraModel(session.camera, session.distortion, reference.shape[:2])
-    spec = load_material_coordinate_specs(config_path).observation
-    grid = load_sampling_grid(
-        grid_path, calibration, camera, (spec.rows, spec.columns),
-        template_xy_mm=session.xy, contact_offset_mm=contact_offset_mm)
-    reference_surface = OffsetSurface(
-        extend_surface(reference_marker_surface, grid.parameter_bounds), contact_offset_mm)
-    reference_mask = reference_fit['inner_region'].mask
-    reference_tracking_bgr = linear_rgb_to_tracking_bgr8(reference)
-    sizes = marker_reference_sizes(
-        reference, reference_fit['tracking']['pixels'],
-        tracking_bgr=reference_tracking_bgr)
-    reference_marker_mask = build_marker_image_mask(reference, reference_fit['tracking']['pixels'],
-                                                   reference_fit['tracking']['valid'], sizes,
-                                                   tracking_bgr=reference_tracking_bgr)
-    # Keep the reference's marker IDs while fitting an independent current shape.
-    session.model.reset()
-    current_fit = _fit_frame(session, image, '当前图')
-    current_surface = OffsetSurface(
-        extend_surface(BicubicSurfaceAdapter(session.model, current_fit['coefficients']),
-                       grid.parameter_bounds), contact_offset_mm)
-    current_mask = current_fit['inner_region'].mask
-    if match_aspect:
-        pilot_map = sample_material_map(current_surface, camera, grid, current_mask)
-        width, height = surface_grid_curve_lengths(pilot_map.xyz, pilot_map.valid_mask)
-        long_edge_points = max(3, spec.rows, spec.columns)
-        if height >= width:
-            shape = (long_edge_points, max(3, 1+round((long_edge_points-1)*width/height)))
-        else:
-            shape = (max(3, 1+round((long_edge_points-1)*height/width)), long_edge_points)
-        grid = load_sampling_grid(
-            grid_path, calibration, camera, shape,
-            template_xy_mm=session.xy, contact_offset_mm=contact_offset_mm)
-    reference_map = sample_material_map(reference_surface, camera, grid, reference_mask)
-    current_map = sample_material_map(current_surface, camera, grid, current_mask)
-    current_tracking_bgr = linear_rgb_to_tracking_bgr8(image)
-    marker_mask = build_marker_image_mask(
-        image, current_fit['tracking']['pixels'], current_fit['tracking']['valid'],
-        sizes, tracking_bgr=current_tracking_bgr)
-    data = make_reconstruction_input(current_map, reference_map, image, reference,
-                                     current_mask, reference_mask, marker_mask, reference_marker_mask,
-                                     contact_offset_mm)
-    template_lo, template_hi = session.xy.min(axis=0), session.xy.max(axis=0)
-    data['extrapolated_mask'] = np.any((grid.parameters < template_lo) | (grid.parameters > template_hi), axis=-1)
-    print(f"整体重建完成: marker={int(current_fit['tracking']['valid'].sum())} "
-          f"reprojection_rms_px={current_fit['info']['reprojection_rms_px']:.6g} "
-          f"solver_grid={current_map.xyz.shape[0]}x{current_map.xyz.shape[1]}")
-    curvature = compute_surface_curvature(
-        current_map.xyz, current_map.valid_mask, current_map.coordinates, session.xy,
-        smoothing_half_width_mm=curvature_smoothing_half_width_mm)
-    result = reconstruct_from_input(data, calibration, settings)
-    return replace(result, overall_curvature=curvature, st=current_map.st,
-                   coordinate_chart_id=current_map.chart_id), output_path
+    calibration_offset_mm = load_contact_surface_offset_mm(config_path)
+    contact_offset_mm = (calibration_offset_mm if experimental_contact_offset_mm is None
+                         else _offset_value(experimental_contact_offset_mm, 'Experimental contact offset'))
+    return _ImageReconstructionInputs(
+        config_path, image_path, reference_path, grid_path, output_path, settings,
+        calibration, match_aspect, curvature_smoothing_half_width_mm,
+        calibration_offset_mm, contact_offset_mm)
+
+
+def _aspect_matched_shape(rows, columns, width, height):
+    long_edge_points = max(3, rows, columns)
+    if height >= width:
+        return long_edge_points, max(3, 1 + round((long_edge_points-1)*width/height))
+    return max(3, 1 + round((long_edge_points-1)*height/width)), long_edge_points
+
+
+@single_image_fitting()
+def reconstruct_image(
+    image_path: str | Path,
+    config_path: str | Path = DEFAULT_CONFIG_PATH,
+    *,
+    reference_image: str | None = None,
+    material_grid_file: str | None = None,
+    calibration_file: str | None = None,
+    output: str | None = None,
+    lsmr_atol: float | None = None,
+    lsmr_btol: float | None = None,
+    lsmr_max_iterations: int | None = None,
+    experimental_contact_offset_mm: float | None = None,
+) -> tuple[LocalReconstructionResult, Path]:
+    """Reconstruct one frame with the GPU session and return its output path."""
+    from reconstruction.accelerated import GPUReconstructionSession
+
+    inputs = _resolve_image_inputs(
+        image_path, config_path, reference_image=reference_image, material_grid_file=material_grid_file,
+        calibration_file=calibration_file, output=output, lsmr_atol=lsmr_atol,
+        lsmr_btol=lsmr_btol, lsmr_max_iterations=lsmr_max_iterations,
+        experimental_contact_offset_mm=experimental_contact_offset_mm)
+    with GPUReconstructionSession(inputs) as session:
+        return session.reconstruct(inputs.image_path), inputs.output_path

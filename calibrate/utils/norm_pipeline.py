@@ -27,9 +27,10 @@ from utils.surface_sampling import (sample_mask_to_surface,
 from utils.sphere_geometry import (intersect_sphere_rays, select_sphere_cap,
                                    sphere_normals)
 from utils.sphere_contact import SphereSurfaceContact
-from utils.color_difference import (CAMERA_RGB_TRANSFER_FUNCTION,
-                                    require_camera_rgb_transfer, signed_color_difference)
-from utils.region_annotations import dilate_contact_mask, load_regions, region_masks
+from utils.color_difference import (CAMERA_RGB_TRANSFER_FUNCTION, RAW_RESIDUAL_ALIGNMENT,
+                                    RGB_RESIDUAL_ALIGNMENT_KEY, require_camera_rgb_transfer,
+                                    signed_color_difference)
+from utils.region_annotations import RightEdgeDefect, dilate_contact_mask, load_regions, region_masks
 from utils.reconstruction_interface import (load_material_coordinate_specs, MaterialCoordinateMap,
                                             MaterialCoordinateSystems)
 from utils.normal_mapping import build_normal_lut
@@ -38,11 +39,12 @@ from reconstruction.surface_reconstruction.surface import SurfaceModel, BicubicS
 from reconstruction.surface_reconstruction.run_reconstruction import SurfaceReconstructionProvider, SurfaceReconstructionSession
 from reconstruction.surface_reconstruction.tracking import match_still_markers
 from reconstruction.surface_reconstruction.markers import (InnerRegion, find_tracking_region,
-    marker_reference_sizes, build_marker_image_mask)
+    marker_reference_sizes, build_marker_image_mask, project_marker_pixels)
 
 
-CONTACT_OUTER_MARGIN_PX = 20
-MAXIMUM_CONTACT_FIT_ITERATIONS = 6
+DEFAULT_BACKGROUND_CONTACT_EXCLUSION_MARGIN_PX = 20
+DEFAULT_BACKGROUND_ZERO_SLOPE_RATIO = 0.25
+DEFAULT_CONTACT_CORE_RADIUS_FRACTION = 0.65
 
 
 class FrameCalibrationError(ValueError):
@@ -86,14 +88,59 @@ class CalibrationSettings:
     lut_dir: Path | None = None
     export_output: bool = False
     mlp_options: dict = field(default_factory=dict)
-    background_contact_exclusion_margin_px: int = CONTACT_OUTER_MARGIN_PX
+    background_contact_exclusion_margin_px: int = DEFAULT_BACKGROUND_CONTACT_EXCLUSION_MARGIN_PX
+    deep_contact_depth_mm: float | None = None
+    deep_background_contact_exclusion_margin_px: int | None = None
+    lut_max_indentation_depth_mm: float | None = None
+    background_max_indentation_depth_mm: float | None = None
+    background_zero_slope_ratio: float = DEFAULT_BACKGROUND_ZERO_SLOPE_RATIO
+    contact_core_radius_fraction: float = DEFAULT_CONTACT_CORE_RADIUS_FRACTION
     single_frame_markers: bool = False
+    background_validation_defect: RightEdgeDefect | None = None
 
     def __post_init__(self):
         validate_method(self.method)
         margin = self.background_contact_exclusion_margin_px
         if isinstance(margin, bool) or not isinstance(margin, int) or margin < 0:
             raise ValueError('normal_calibration.background_contact_exclusion_margin_px 必须是非负整数')
+        deep_depth = self.deep_contact_depth_mm
+        deep_margin = self.deep_background_contact_exclusion_margin_px
+        if (deep_depth is None) != (deep_margin is None):
+            raise ValueError(
+                'normal_calibration.deep_contact_depth_mm 与 deep_background_contact_exclusion_margin_px 必须同时配置'
+            )
+        if deep_depth is not None:
+            if isinstance(deep_depth, bool) or not isinstance(deep_depth, (int, float, np.number)) \
+                    or not np.isfinite(float(deep_depth)) or float(deep_depth) <= 0:
+                raise ValueError('normal_calibration.deep_contact_depth_mm 必须是有限正数')
+            if isinstance(deep_margin, bool) or not isinstance(deep_margin, int) or deep_margin < margin:
+                raise ValueError(
+                    'normal_calibration.deep_background_contact_exclusion_margin_px 必须是不小于基础保护圈的整数'
+                )
+            object.__setattr__(self, 'deep_contact_depth_mm', float(deep_depth))
+        for field_name in ('lut_max_indentation_depth_mm', 'background_max_indentation_depth_mm'):
+            limit = getattr(self, field_name)
+            if limit is not None:
+                if isinstance(limit, bool) or not isinstance(limit, (int, float, np.number)) \
+                        or not np.isfinite(float(limit)) or float(limit) <= 0:
+                    raise ValueError(f'normal_calibration.{field_name} 必须是有限正数')
+                object.__setattr__(self, field_name, float(limit))
+        if (self.lut_max_indentation_depth_mm is not None
+                and self.background_max_indentation_depth_mm is not None
+                and self.background_max_indentation_depth_mm < self.lut_max_indentation_depth_mm):
+            raise ValueError(
+                'normal_calibration.background_max_indentation_depth_mm 须大于等于 lut_max_indentation_depth_mm'
+            )
+        bg_ratio = self.background_zero_slope_ratio
+        if isinstance(bg_ratio, bool) or not isinstance(bg_ratio, (int, float, np.number)) \
+                or not np.isfinite(float(bg_ratio)) or float(bg_ratio) < 0:
+            raise ValueError('normal_calibration.background_zero_slope_ratio 必须是非负有限实数')
+        object.__setattr__(self, 'background_zero_slope_ratio', float(bg_ratio))
+        core_fraction = self.contact_core_radius_fraction
+        if isinstance(core_fraction, bool) or not isinstance(core_fraction, (int, float, np.number)) \
+                or not np.isfinite(float(core_fraction)) or not 0 < float(core_fraction) <= 1:
+            raise ValueError('normal_calibration.contact_core_radius_fraction 必须在 (0, 1] 内')
+        object.__setattr__(self, 'contact_core_radius_fraction', float(core_fraction))
         if not isinstance(self.mlp_options, dict):
             raise ValueError('normal_calibration.mlp must be a mapping')
         if not np.isfinite(self.contact_offset_mm):
@@ -124,6 +171,37 @@ class CalibrationSettings:
         return dict(size=self.lut_size, maximum_rms_angle_degrees=self.maximum_rms_angle_degrees)
 
 
+def resolve_background_exclusion_margin_px(
+    settings: CalibrationSettings,
+    indentation_depth_mm: float | None,
+    *,
+    contact_status: str | None = None,
+    center_signed_distance_mm: float | None = None,
+) -> int | None:
+    """Resolve the image-space sphere exclusion margin for one calibration frame.
+
+    Returns ``None`` for verified air frames (no contact on the positive-normal side)
+    so the full valid surface participates in background fitting. Deep presses above
+    ``settings.deep_contact_depth_mm`` widen the guard ring to
+    ``settings.deep_background_contact_exclusion_margin_px``.
+    """
+    if contact_status == 'no_contact':
+        if center_signed_distance_mm is not None and center_signed_distance_mm >= 0:
+            return None
+        if center_signed_distance_mm is not None and center_signed_distance_mm < 0 \
+                and settings.deep_background_contact_exclusion_margin_px is not None:
+            return settings.deep_background_contact_exclusion_margin_px
+        if indentation_depth_mm is not None and indentation_depth_mm <= 0:
+            return None
+    if (settings.deep_contact_depth_mm is not None
+            and settings.deep_background_contact_exclusion_margin_px is not None
+            and indentation_depth_mm is not None
+            and np.isfinite(indentation_depth_mm)
+            and float(indentation_depth_mm) > settings.deep_contact_depth_mm):
+        return settings.deep_background_contact_exclusion_margin_px
+    return settings.background_contact_exclusion_margin_px
+
+
 def parse_settings(config_path, overrides=None):
     config_path = Path(config_path).expanduser().resolve()
     config = load_config(config_path)
@@ -137,6 +215,9 @@ def parse_settings(config_path, overrides=None):
     patterns = tuple(str(_path(pattern, base, 'images')) for pattern in images)
     reference = raw.get('reference_image')
     checks = raw.get('checks') or {}
+    defect = checks.get('background_right_edge_defect')
+    if defect is not None and (not isinstance(defect, dict) or set(defect) != {'rows', 'inset_px'}):
+        raise ValueError('normal_calibration.checks.background_right_edge_defect 需要 rows 和 inset_px')
     return CalibrationSettings(work_dir=work,
         input_file=_path(raw.get('input_file') or work/'normal_samples.npz', base, 'input_file'),
         output=_path(raw.get('output') or work/'normal_lut.npz', base, 'output'),
@@ -150,7 +231,16 @@ def parse_settings(config_path, overrides=None):
         export_output=bool((overrides or {}).get('output') or raw.get('output')),
         mlp_options=raw.get('mlp') or {},
         background_contact_exclusion_margin_px=raw.get('background_contact_exclusion_margin_px',
-                                                       CONTACT_OUTER_MARGIN_PX),
+                                                       DEFAULT_BACKGROUND_CONTACT_EXCLUSION_MARGIN_PX),
+        deep_contact_depth_mm=raw.get('deep_contact_depth_mm'),
+        deep_background_contact_exclusion_margin_px=raw.get('deep_background_contact_exclusion_margin_px'),
+        lut_max_indentation_depth_mm=raw.get('lut_max_indentation_depth_mm'),
+        background_max_indentation_depth_mm=raw.get('background_max_indentation_depth_mm'),
+        background_zero_slope_ratio=raw.get('background_zero_slope_ratio',
+                                            DEFAULT_BACKGROUND_ZERO_SLOPE_RATIO),
+        contact_core_radius_fraction=raw.get('contact_core_radius_fraction',
+                                             DEFAULT_CONTACT_CORE_RADIUS_FRACTION),
+        background_validation_defect=RightEdgeDefect(**defect) if defect is not None else None,
         lut_size=int(raw.get('lut_size', 64)),
         maximum_rms_angle_degrees=float(raw.get('maximum_rms_angle_degrees', 5)),
         **{key: float(checks[key]) for key in ('background_max_abs', 'background_min_fraction',
@@ -229,6 +319,7 @@ def _provider_from_frame(frame):
     provider.contact_offset_mm = frame.contact_offset_mm
     provider.coordinate_chart = frame.chart
     provider.coordinate_chart_file = frame.chart_file
+    provider._device_basis = {}
     provider.last_frame_result = dict(tracking=frame.tracking,
         inner_region=InnerRegion((0, 0, *session.expected_size), np.empty((0, 1, 2), int),
                                  frame.surface_mask, frame.surface_mask),
@@ -337,8 +428,13 @@ def load_frame_calibration_data(path: str | Path, settings: CalibrationSettings)
                 _, projected = project_points(maps[name].xyz, camera)
                 maps[name] = replace(maps[name], valid_mask=(coordinate_valid & projected
                     & sample_mask_to_surface(region.mask, maps[name].uv)))
+            projected_markers = (
+                project_marker_pixels(model.B @ coefficients, camera.matrix, camera.distortion)
+                if len(template) == len(data['marker_pixels']) else None
+            )
             marker_mask = build_marker_image_mask(linear_rgb, data['marker_pixels'],
-                                                 data['marker_valid'], data['reference_marker_sizes'])
+                                                 data['marker_valid'], data['reference_marker_sizes'],
+                                                 fallback_pixels=projected_markers)
             return FrameCalibrationData(str(data['image_key']), int(data['image_index']),
                 Path(str(data['source_image'])), linear_rgb, region.mask,
                 dict(pixels=data['marker_pixels'], valid=data['marker_valid'], confidence=data['marker_confidence']),
@@ -356,9 +452,15 @@ def _frame_from_provider(provider, systems, image, source, key, index, sizes, co
     result = provider.last_frame_result
     session = provider.session
     contact_offset_mm = float(provider.contact_offset_mm)
+    projected_markers = result.get('projected_marker_pixels')
+    if projected_markers is None and len(session.xy) == len(result['tracking']['pixels']):
+        projected_markers = project_marker_pixels(
+            session.model.B @ coefficients, session.camera, session.distortion)
+    marker_valid = result.get('marker_fit_valid', result['tracking']['valid'])
     return FrameCalibrationData(key, index, Path(source), image, result['inner_region'].mask,
         result['tracking'], session.xy.copy(), sizes,
-        build_marker_image_mask(image, result['tracking']['pixels'], result['tracking']['valid'], sizes),
+        build_marker_image_mask(image, result['tracking']['pixels'], marker_valid, sizes,
+                                fallback_pixels=projected_markers),
         coefficients.copy(), _frame_surface(session.model, coefficients, contact_offset_mm,
                                             provider.coordinate_chart.parameter_bounds), contact_offset_mm,
         CameraModel(session.camera, session.distortion, image.shape[:2]), provider.coordinate_chart,
@@ -482,6 +584,7 @@ def compute_frame_colors(final_frame, reference, settings):
     delta, photo = signed_color_difference(observed['observed_color_grid'], background.values, photo)
     return dict(reference_color_grid=background.values.astype(np.float32),
                 observed_color_grid=observed['observed_color_grid'], color_residual_grid=delta,
+                rgb_residual_alignment=RAW_RESIDUAL_ALIGNMENT,
                 geometry_valid_mask=observed['geometry_valid_mask'], photometric_valid_mask=photo)
 
 
@@ -498,25 +601,68 @@ def sphere_contact_for_annotation(frame, annotation, settings):
     return contact
 
 
+def contact_core_depth_mm(depth_mm: float, radius_mm: float, core_fraction: float) -> float:
+    """Return the sphere indentation depth whose intersection radius equals core_fraction * a_geom."""
+    depth, radius, alpha = float(depth_mm), float(radius_mm), float(core_fraction)
+    if (not np.isfinite([depth, radius, alpha]).all()
+            or depth <= 0 or radius <= 0 or depth > radius or not 0 < alpha <= 1):
+        raise ValueError('Require finite 0 < depth_mm <= radius_mm and 0 < core_fraction <= 1')
+    a_core_sq = (alpha * alpha) * depth * (2.0 * radius - depth)
+    return float(a_core_sq / (radius + math.sqrt(max(radius * radius - a_core_sq, 0.0))))
+
+
+def contact_normalized_radius_grid(
+    frame: FrameCalibrationData,
+    center_parameters: np.ndarray,
+    radius_mm: float,
+    depth_mm: float,
+) -> tuple[np.ndarray, float]:
+    """Compute tangent-plane normalized contact radius u = r_perp / a_geom on the observation grid."""
+    depth, radius = float(depth_mm), float(radius_mm)
+    if not np.isfinite([depth, radius]).all() or depth <= 0 or radius <= 0 or depth > radius:
+        raise ValueError('Require finite 0 < depth_mm <= radius_mm')
+    ab = np.asarray(center_parameters, np.float64).reshape(1, 2)
+    if not np.isfinite(ab).all():
+        raise ValueError('center_parameters must be finite (a, b)')
+    origin = np.asarray(frame.surface.evaluate(ab), np.float64)[0]
+    da, db = frame.surface.first_derivatives(ab)
+    cross = np.cross(np.asarray(da, np.float64)[0], np.asarray(db, np.float64)[0])
+    norm = float(np.linalg.norm(cross))
+    if not np.isfinite(norm) or norm <= 1e-12:
+        raise ValueError('Contact center surface normal is degenerate')
+    n0 = cross / norm
+    a_geom = math.sqrt(depth * (2.0 * radius - depth))
+    delta = np.asarray(frame.systems.observation.xyz, np.float64) - origin
+    proj = np.einsum('...i,i->...', delta, n0)
+    perp_sq = np.maximum(np.sum(delta * delta, axis=-1) - proj * proj, 0.0)
+    return (np.sqrt(perp_sq) / a_geom).astype(np.float32), float(a_geom)
+
+
+def contact_core_boundary_px(
+    frame: FrameCalibrationData,
+    center_px,
+    depth_mm: float,
+    radius_mm: float,
+    side: int,
+    core_fraction: float,
+    *,
+    solver: SphereSurfaceContact | None = None,
+) -> np.ndarray:
+    """Project the inner elastic contact core boundary (core_fraction * a_geom) into image pixels."""
+    h_core = contact_core_depth_mm(depth_mm, radius_mm, core_fraction)
+    active_solver = solver if solver is not None else SphereSurfaceContact(
+        frame.surface, frame.camera, frame.systems.geometry)
+    return active_solver.compute(center_px, h_core, radius_mm, side).boundary_px
+
+
 def _contact_annotation(annotation, contact):
     return replace(annotation, shape='sphere_contact', contour_px=contact.boundary_px.tolist())
 
 
-def _excluded_marker_ids(frame, exclusion):
-    pixels = np.asarray(frame.tracking['pixels'])
-    valid = np.asarray(frame.tracking['valid'], bool) & np.isfinite(pixels).all(axis=1)
-    ij = np.rint(np.nan_to_num(pixels)).astype(int)
-    h, w = exclusion.shape
-    inside = valid & (ij[:, 0] >= 0) & (ij[:, 0] < w) & (ij[:, 1] >= 0) & (ij[:, 1] < h)
-    excluded = np.zeros(len(pixels), bool)
-    excluded[inside] = exclusion[ij[inside, 1], ij[inside, 0]]
-    return excluded
-
-
-def _refit_frame(prepared, reference, provider, exclusion=None, *, stage='initial'):
+def _refit_frame(prepared, reference, provider, *, stage='initial'):
     try:
         systems = provider.fit_tracked_frame(_specs(prepared), prepared.surface_mask,
-                                             exclusion, reference.coefficients)
+                                             prior_coefficients=reference.coefficients)
     except (ValueError, RuntimeError) as exc:
         raise FrameCalibrationError('geometry_rejected', str(exc)) from exc
     result = provider.last_frame_result
@@ -532,24 +678,6 @@ def initial_calibration_surface(frame, reference):
     if frame.geometry_stage == 'preview_reference':
         return _refit_frame(frame, reference, _provider_from_frame(frame))
     return frame
-
-
-def _fit_contact_surface(prepared, reference, annotation, settings):
-    """Keep the image anchor fixed and iterate until the excluded markers agree."""
-    provider = _provider_from_frame(prepared)
-    contact = sphere_contact_for_annotation(prepared, annotation, settings)
-    for _ in range(MAXIMUM_CONTACT_FIT_ITERATIONS):
-        region = _contact_annotation(annotation, contact)
-        masks = region_masks(region, prepared.linear_rgb.shape, outer_margin_px=CONTACT_OUTER_MARGIN_PX)
-        excluded = _excluded_marker_ids(prepared, masks['exclusion'])
-        final = _refit_frame(prepared, reference, provider, masks['exclusion'], stage='final')
-        contact = sphere_contact_for_annotation(final, annotation, settings)
-        region = _contact_annotation(annotation, contact)
-        masks = region_masks(region, final.linear_rgb.shape, outer_margin_px=CONTACT_OUTER_MARGIN_PX)
-        if np.array_equal(excluded, _excluded_marker_ids(prepared, masks['exclusion'])):
-            return final, contact, region, masks
-    raise FrameCalibrationError('geometry_rejected',
-        'Contact boundary / excluded-marker iteration did not converge; adjust position or depth')
 
 
 def make_sphere_labels(frame, annotation, sphere, settings, *, center_frame=None,
@@ -574,7 +702,7 @@ def make_sphere_labels(frame, annotation, sphere, settings, *, center_frame=None
     _, points, roots_valid = intersect_sphere_rays(np.zeros(3), rays, sphere)
     normals = -settings.side*sphere_normals(points[..., root_index, :], sphere)
     slopes, finite = normals_to_local_slopes(normals, geometry['normal'], geometry['frame'])
-    masks = region_masks(annotation, frame.linear_rgb.shape, outer_margin_px=CONTACT_OUTER_MARGIN_PX)
+    masks = region_masks(annotation, frame.linear_rgb.shape, outer_margin_px=0)
     contact = sample_mask_to_surface(masks['contact'], grid.uv)
     valid = (ray_valid & roots_valid[..., root_index] & finite & geometry['valid']
              & ((normals @ n0) > .1) & contact)
@@ -596,14 +724,19 @@ def _finalize_contact_geometry(prepared, reference, annotation, settings):
     if (not np.array_equal(prepared.camera.matrix, reference.camera.matrix)
             or not np.array_equal(prepared.camera.distortion, reference.camera.distortion)):
         raise FrameCalibrationError('coordinate_chart_invalid', 'Prepared/reference camera mismatch')
+    # Markers are printed on the inextensible PVC backing layer, so local silicone
+    # indentation keeps all valid PVC markers on the global isometric surface.
     prepared = initial_calibration_surface(prepared, reference)
     try:
-        final, contact, annotation, masks = _fit_contact_surface(prepared, reference, annotation, settings)
+        contact = sphere_contact_for_annotation(prepared, annotation, settings)
     except FrameCalibrationError:
         raise
     except ValueError as exc:
         raise FrameCalibrationError('sphere_contact_failed', str(exc)) from exc
-    return final, contact, annotation, masks
+    final = replace(prepared, geometry_stage='final')
+    region = _contact_annotation(annotation, contact)
+    masks = region_masks(region, final.linear_rgb.shape, outer_margin_px=0)
+    return final, contact, region, masks
 
 
 def _geometry_record(final, contact, annotation, colors, metrics):
@@ -663,7 +796,10 @@ def finalize_image(prepared: FrameCalibrationData, reference: FrameCalibrationDa
     background_valid = colors['photometric_valid_mask'] & outside
     denominator = np.count_nonzero(colors['photometric_valid_mask'])
     fraction = float(background_valid.sum()/max(denominator, 1))
-    median = (float(np.median(np.max(np.abs(colors['color_residual_grid'][background_valid]), axis=-1)))
+    # Preserve the existing frame acceptance criterion on unaligned color differences.
+    raw_background = (colors['observed_color_grid'][background_valid]
+                      - colors['reference_color_grid'][background_valid])
+    median = (float(np.median(np.max(np.abs(raw_background), axis=-1)))
               if background_valid.any() else None)
     metrics = dict(background_fraction=fraction, background_median_max_abs=median,
                    background_contact_exclusion_margin_px=margin, **_fit_metrics(final))
@@ -744,6 +880,8 @@ def export_normal_samples(frame_records, settings, output_path):
         if (frame.geometry_stage != 'final' or frame.chart.chart_id != first.chart.chart_id
                 or record['reference_image'] != records[0]['reference_image']):
             raise FrameCalibrationError('coordinate_chart_invalid', 'Samples need final geometry and one frozen chart')
+        if record.get(RGB_RESIDUAL_ALIGNMENT_KEY) != RAW_RESIDUAL_ALIGNMENT:
+            raise ValueError('Image frame residual alignment mismatch; regenerate samples')
         valid = np.asarray(record['sample_valid_mask'], bool)
         grid = frame.systems.observation
         fields['color_residual_samples'].append(record['color_residual_grid'][valid])
@@ -759,7 +897,9 @@ def export_normal_samples(frame_records, settings, output_path):
     values.update(format_version=1, image_paths=np.asarray(keys),
                   reference_image=records[0]['reference_image'],
                   sphere_radius_mm=settings.sphere_radius_mm, sphere_side=settings.sphere_side,
-                  boundary_model=settings.boundary_model, **_coordinate_metadata(first, output_path))
+                  boundary_model=settings.boundary_model,
+                  rgb_residual_alignment=RAW_RESIDUAL_ALIGNMENT,
+                  **_coordinate_metadata(first, output_path))
     return _save_npz(output_path, **values)
 
 
@@ -807,6 +947,11 @@ def sample_curvatures_from_caches(samples, work_dir):
                             raise ValueError(f'{field} differs for {key}')
                 if str(frame['reference_image']) != str(samples['reference_image']):
                     raise ValueError(f'Reference image differs for {key}')
+                if (RGB_RESIDUAL_ALIGNMENT_KEY in samples
+                        and (RGB_RESIDUAL_ALIGNMENT_KEY not in frame
+                             or str(frame[RGB_RESIDUAL_ALIGNMENT_KEY])
+                             != str(samples[RGB_RESIDUAL_ALIGNMENT_KEY]))):
+                    raise ValueError(f'Frame/sample residual alignment differs for {key}; regenerate samples')
                 selected = np.asarray(frame['sample_valid_mask'], bool)
                 sample_group = groups == group
                 for frame_field, sample_field in (('color_residual_grid', 'color_residual_samples'),
@@ -887,7 +1032,8 @@ def _split_image_groups(image_index, keys, fraction):
 def _grouped_sample_metadata(samples, sample_path, settings):
     required = ('coordinate_kind', 'coordinate_chart_id', 'coordinate_chart_file', 'frame_convention',
                 'residual_domain', 'color_space', 'rgb_transfer_function', 'reference_image',
-                'sphere_radius_mm', 'sphere_side', 'boundary_model', 'contact_offset_mm', 'domain_kind')
+                'sphere_radius_mm', 'sphere_side', 'boundary_model', 'contact_offset_mm', 'domain_kind',
+                RGB_RESIDUAL_ALIGNMENT_KEY)
     missing = set(required)-set(samples)
     if missing:
         raise ValueError(f'Image samples lack {sorted(missing)}; rerun prepare and samples')
@@ -898,7 +1044,8 @@ def _grouped_sample_metadata(samples, sample_path, settings):
     _require_contact_offset(metadata['contact_offset_mm'], settings.contact_offset_mm, 'Training samples')
     for key, expected in dict(coordinate_kind=COORDINATE_KIND, frame_convention=FRAME_CONVENTION,
                               residual_domain='material_grid', color_space='linear_rgb',
-                              boundary_model='zero_boundary_displacement', domain_kind=DOMAIN_KIND).items():
+                              boundary_model='zero_boundary_displacement', domain_kind=DOMAIN_KIND,
+                              rgb_residual_alignment=RAW_RESIDUAL_ALIGNMENT).items():
         if metadata[key] != expected:
             raise ValueError(f'Invalid sample declaration: {key}; rerun prepare and samples')
     chart_path = (Path(sample_path).resolve().parent/metadata['coordinate_chart_file']).resolve()
@@ -998,9 +1145,14 @@ def _fit_and_validate_samples(sample_path, settings, files):
     if 'image_index' not in samples:
         if settings.method != 'table':
             raise ValueError('MLP training requires grouped images for independent validation')
+        alignment = np.asarray(samples.get(RGB_RESIDUAL_ALIGNMENT_KEY, RAW_RESIDUAL_ALIGNMENT)).item()
+        if alignment != RAW_RESIDUAL_ALIGNMENT:
+            raise ValueError(f'Unsupported external sample residual alignment: {alignment!r}')
+        base_report[RGB_RESIDUAL_ALIGNMENT_KEY] = alignment
         model = build_normal_lut(colors, slopes, **settings.lut_options())
         model = replace(model, metadata=dict(method='table', validation_status='unvalidated_external_samples',
-                                             contact_offset_mm=settings.contact_offset_mm))
+                                             contact_offset_mm=settings.contact_offset_mm,
+                                             rgb_residual_alignment=alignment))
         model.save(files.model_file, total_sample_count=len(colors))
         report = dict(base_report, status='unvalidated_external_samples', model_file=str(files.model_file),
                       model_sha256=_sha256(files.model_file), total_sample_count=len(colors))
@@ -1008,6 +1160,7 @@ def _fit_and_validate_samples(sample_path, settings, files):
         return report
 
     metadata, chart_path = _grouped_sample_metadata(samples, sample_path, settings)
+    base_report[RGB_RESIDUAL_ALIGNMENT_KEY] = metadata[RGB_RESIDUAL_ALIGNMENT_KEY]
     groups = np.asarray(samples['image_index'])
     keys = np.asarray(samples['image_paths']).astype(str)
     if (groups.shape != (len(colors),) or groups.dtype.kind not in 'iu' or keys.ndim != 1

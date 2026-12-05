@@ -83,16 +83,23 @@ class ProjectionTriangles:
         if candidates is None:
             candidates = np.arange(len(self.uv))
         candidates = np.asarray(candidates, dtype=int)
-        in_bounds = ((pixel >= self.lower[candidates]-1e-6)
-                     & (pixel <= self.upper[candidates]+1e-6)).all(axis=1)
-        ids = candidates[in_bounds]
-        delta = pixel-self.uv[ids, 0]
+        pixels = np.broadcast_to(pixel, (len(candidates), 2))
+        rows, weights = self.containing_pairs(pixels, candidates)
+        return candidates[rows], weights
+
+    def containing_pairs(self, pixels: np.ndarray, candidates: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Return matching row indices and barycentric weights for paired pixels and triangle IDs."""
+        in_bounds = ((pixels >= self.lower[candidates]-1e-6)
+                     & (pixels <= self.upper[candidates]+1e-6)).all(axis=1)
+        rows = np.flatnonzero(in_bounds)
+        ids = candidates[rows]
+        delta = pixels[rows]-self.uv[ids, 0]
         edge1, edge2, det = self.edge1[ids], self.edge2[ids], self.determinants[ids]
         u = (delta[:, 0]*edge2[:, 1]-delta[:, 1]*edge2[:, 0])/det
         v = (edge1[:, 0]*delta[:, 1]-edge1[:, 1]*delta[:, 0])/det
         weights = np.column_stack((1-u-v, u, v))
         inside = (weights >= -1e-6).all(axis=1)
-        return ids[inside], weights[inside]
+        return rows[inside], weights[inside]
 
 
 def build_projection_triangles(seed_grid) -> ProjectionTriangles:

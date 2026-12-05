@@ -9,6 +9,7 @@
     "temporal_sigma_mm": 3.0,
     "max_nfev": 35,
     "initialization_nfev": 70,
+    "initialization_workers": 4,
     "max_reprojection_px": 1.5,
     "max_metric_error": 0.08
   }

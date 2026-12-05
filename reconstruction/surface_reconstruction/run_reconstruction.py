@@ -9,23 +9,24 @@ import argparse
 import csv
 import json
 import time
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 import threading
 import cv2
 import numpy as np
 try:
-    from .surface import SurfaceModel, local_coordinates
+    from .surface import SurfaceModel, local_coordinates, single_image_fitting
     from .tracking import TrackingSeed, MarkerTracker, require_regular_template
     from .display import SurfaceView, marker_overlay
-    from .markers import inspect_cross_candidates, find_tracking_region
+    from .markers import inspect_cross_candidates, find_tracking_region, project_marker_pixels
 except ImportError:  # Keep ``python run_reconstruction.py`` working.
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from surface import SurfaceModel, local_coordinates
+    from surface import SurfaceModel, local_coordinates, single_image_fitting
     from tracking import TrackingSeed, MarkerTracker, require_regular_template
     from display import SurfaceView, marker_overlay
-    from markers import inspect_cross_candidates, find_tracking_region
+    from markers import inspect_cross_candidates, find_tracking_region, project_marker_pixels
 
 try:
     from utils.color_difference import bgr8_to_linear_rgb
@@ -92,17 +93,10 @@ class SurfaceReconstructionSession:
         self.lost_frames = self.shape_failed_frames = 0
         self.model.reset()
 
-    def fit_observations(self, tracking, *, exclusion_mask=None, prior_coefficients=None):
+    def fit_observations(self, tracking, *, prior_coefficients=None):
         pixels = np.asarray(tracking['pixels'], np.float64)
         fit_valid = np.asarray(tracking['valid'], bool).copy() & np.isfinite(pixels).all(1)
-        if exclusion_mask is not None:
-            mask = np.asarray(exclusion_mask, bool)
-            if mask.shape != self.expected_size[::-1]:
-                raise ValueError('Fit exclusion mask shape mismatch')
-            ij = np.rint(np.nan_to_num(pixels)).astype(int)
-            inside = (ij >= 0).all(1) & (ij[:, 0] < mask.shape[1]) & (ij[:, 1] < mask.shape[0])
-            fit_valid[inside] &= ~mask[ij[inside, 1], ij[inside, 0]]
-        points = coefficients = None
+        points = coefficients = projected_marker_pixels = None
         error = ''
         if prior_coefficients is not None:
             self.model.previous = np.array(prior_coefficients, np.float64, copy=True)
@@ -110,32 +104,35 @@ class SurfaceReconstructionSession:
         try:
             points, coefficients, info = self.model.fit(pixels, fit_valid, tracking['confidence'])
             fit_valid[info.get('rejected_observation_ids', [])] = False
+            projected_marker_pixels = project_marker_pixels(points, self.camera, self.distortion)
             self.shape_failed_frames = 0
         except (ValueError, RuntimeError, cv2.error) as exc:
             self.shape_failed_frames += 1
             status = 'insufficient_observations' if fit_valid.sum() < self.model.minimum_observations else 'fit_rejected'
             info = {'status': status}
             error = str(exc)
-        return dict(tracking=tracking, marker_fit_valid=fit_valid, points=points,
+        return dict(tracking=tracking, marker_fit_valid=fit_valid,
+                    projected_marker_pixels=projected_marker_pixels, points=points,
                     coefficients=coefficients, info=info, error=error, segment=self.segment)
 
-    def process(self, frame_linear_rgb, *, fit=True):
+    def process(self, frame_linear_rgb, *, fit=True, frame_cache=None):
         """Process one float32 linear-RGB frame; adapt only the tracking input."""
         frame_linear_rgb = validate_linear_rgb(frame_linear_rgb)
         if (frame_linear_rgb.shape[1], frame_linear_rgb.shape[0]) != self.expected_size:
             raise ValueError(
                 f'Calibration is for {self.expected_size}; '
                 f'input is {frame_linear_rgb.shape[1::-1]}')
-        tracking_bgr = linear_rgb_to_tracking_bgr8(frame_linear_rgb)
+        tracking_bgr = (linear_rgb_to_tracking_bgr8(frame_linear_rgb) if frame_cache is None
+                        else frame_cache.tracking_bgr)
         tracking = dict(pixels=np.full((len(self.ids), 2), np.nan),
                         valid=np.zeros(len(self.ids), bool), confidence=np.zeros(len(self.ids)))
         region = None
         try:
-            gray, region = find_tracking_region(tracking_bgr)
+            gray, region = find_tracking_region(tracking_bgr, frame_cache=frame_cache)
             if self.tracker is None:
                 seed, _, _ = TrackingSeed.build(
                     frame_linear_rgb, self.ids, self.xy, self.row_direction,
-                    region=region, tracking_bgr=tracking_bgr, tracking_gray=gray)
+                    region=region, tracking_bgr=tracking_bgr, tracking_gray=gray, frame_cache=frame_cache)
                 self.tracker = MarkerTracker(seed)
                 self.model.reset()
                 self.segment += 1
@@ -144,7 +141,7 @@ class SurfaceReconstructionSession:
                                 confidence=np.ones(len(self.ids)))
             else:
                 tracking = self.tracker.update(
-                    frame_linear_rgb, tracking_bgr=tracking_bgr, tracking_gray=gray)
+                    frame_linear_rgb, tracking_bgr=tracking_bgr, tracking_gray=gray, frame_cache=frame_cache)
                 # Invalid slots still locate conservative photometric holes.
                 tracking['pixels'] = np.where(np.isfinite(tracking['pixels']),
                                              tracking['pixels'], self.tracker.positions)
@@ -186,6 +183,7 @@ class SurfaceReconstructionProvider:
         self.last_frame_result = None
         self.coordinate_chart = None
         self.coordinate_chart_file = None
+        self._device_basis = {}
 
     def bind_coordinate_chart(self, chart):
         try:
@@ -201,6 +199,7 @@ class SurfaceReconstructionProvider:
         if np.any(domain[[0, 2]] > template[[0, 2]]) or np.any(domain[[1, 3]] < template[[1, 3]]):
             raise ValueError('Coordinate chart does not contain the physical marker template')
         self.coordinate_chart = chart
+        self._device_basis.clear()
 
     def reset(self, *, clear_coordinate_chart=False):
         self.session.reset()
@@ -208,6 +207,7 @@ class SurfaceReconstructionProvider:
         if clear_coordinate_chart:
             self.coordinate_chart = None
             self.coordinate_chart_file = None
+            self._device_basis.clear()
 
     def track_frame(self, frame_linear_rgb):
         self.last_frame_result = self.session.process(
@@ -223,51 +223,60 @@ class SurfaceReconstructionProvider:
         return mask
 
     def sample_coefficients(self, coefficients, specs, surface_mask=None):
+        import jax
+
+        from utils.jax_device import enable_x64, require_gpu_device
+        from utils.jax_surface_reconstruction import prepare_material_basis, sample_material_geometry_jax
         from utils.reconstruction_interface import MaterialCoordinateMap, MaterialCoordinateSystems
-        from utils.surface_coordinates import build_arclength_chart, sample_surface_grid
-        from utils.surface_projection import CameraModel, project_points
-        from utils.surface_sampling import sample_mask_to_surface
+        from utils.surface_coordinates import build_arclength_chart, regular_surface_coordinates
+        from utils.surface_projection import CameraModel
         try:
             from .surface import BicubicSurfaceAdapter
         except ImportError:
             from surface import BicubicSurfaceAdapter
         from utils.surface_domain import DOMAIN_KIND, estimate_reference_bounds, extend_surface
         from utils.surface_geometry import OffsetSurface
-        marker_surface = BicubicSurfaceAdapter(self.session.model, coefficients)
-        camera = CameraModel(self.session.camera, self.session.distortion,
-                             self.session.expected_size[::-1])
+
+        device = require_gpu_device()
+        session = self.session
+        camera = CameraModel(session.camera, session.distortion, session.expected_size[::-1])
         mask = self._surface_mask(surface_mask)
         if self.coordinate_chart is None:
+            marker_surface = BicubicSurfaceAdapter(session.model, coefficients)
             reference_mask = self._surface_mask(None)
             if reference_mask is None:
                 raise ValueError('Reference black-frame mask is required to establish the material domain')
             bounds = estimate_reference_bounds(marker_surface, self.contact_offset_mm, camera, reference_mask)
             surface = OffsetSurface(extend_surface(marker_surface, bounds), self.contact_offset_mm)
             self.bind_coordinate_chart(build_arclength_chart(surface, domain_kind=DOMAIN_KIND))
-        else:
-            bounds = self.coordinate_chart.parameter_bounds
-            surface = OffsetSurface(extend_surface(marker_surface, bounds), self.contact_offset_mm)
         chart = self.coordinate_chart
         maps = {}
-        for name in ('geometry', 'lightfield', 'observation'):
-            spec = getattr(specs, name)
-            grid = sample_surface_grid(surface, chart, spec.rows, spec.columns)
-            uv, projected = project_points(grid.xyz, camera)
-            valid = grid.coordinate_valid & projected
-            if mask is not None:
-                valid &= sample_mask_to_surface(mask, uv)
-            maps[name] = MaterialCoordinateMap(grid.xyz, uv, grid.parameters, valid,
-                                               grid.st, chart.coordinate_kind, chart.chart_id)
+        with enable_x64(), jax.default_matmul_precision('highest'):
+            frame = jax.device_put((coefficients, self.contact_offset_mm, camera.matrix, camera.distortion, mask), device)
+            coeff, offset, matrix, distortion, device_mask = frame
+            for name in ('geometry', 'lightfield', 'observation'):
+                spec = getattr(specs, name)
+                shape = (spec.rows, spec.columns)
+                parameters, st, coordinate_valid = regular_surface_coordinates(chart, *shape)
+                if shape not in self._device_basis:
+                    basis = prepare_material_basis(parameters, session.xy)
+                    self._device_basis[shape] = jax.device_put(basis, device)
+                xyz, uv, visible, normals_valid = jax.device_get(sample_material_geometry_jax(
+                    coeff, self._device_basis[shape], offset, matrix, distortion, device_mask,
+                    image_shape=camera.image_shape))
+                if self.contact_offset_mm != 0 and not normals_valid.all():
+                    raise ValueError('Contact-surface offset encountered a degenerate tangent')
+                maps[name] = MaterialCoordinateMap(xyz, uv, parameters, coordinate_valid & visible,
+                                                   st, chart.coordinate_kind, chart.chart_id)
         result = MaterialCoordinateSystems(**maps)
         result.validate_against(specs)
         return result
 
-    def fit_tracked_frame(self, specs, surface_mask=None, fit_exclusion_mask=None,
-                          prior_coefficients=None):
+    def fit_tracked_frame(self, specs, surface_mask=None, prior_coefficients=None):
         if self.last_frame_result is None:
             raise RuntimeError('No cached tracking observations')
         cached = self.last_frame_result
-        result = self.session.fit_observations(cached['tracking'], exclusion_mask=fit_exclusion_mask,
+        result = self.session.fit_observations(cached['tracking'],
                                                prior_coefficients=prior_coefficients)
         result['inner_region'] = cached.get('inner_region')
         self.last_frame_result = result
@@ -419,13 +428,12 @@ def save_points(writer, index, timestamp, segment, result, points, xy):
         )
 
 
-def snapshot_image(combined, viewer, coeff):
+def snapshot_image(combined, viewer, coeff, vertices):
     """Append camera-coordinate center and depth readings to a rendered frame."""
     parameters = viewer.uv
     center_parameter = (parameters.min(axis=0) + parameters.max(axis=0)) * 0.5
-    sampled_xyz = viewer.basis @ coeff
     center_xyz = (viewer.model.basis(center_parameter[None, :]) @ coeff)[0]
-    camera_z = sampled_xyz[:, 2]
+    camera_z = vertices[:, 2]
     band_height = 56
     image = np.full(
         (combined.shape[0] + band_height, combined.shape[1], 3), 247, dtype=np.uint8
@@ -453,7 +461,8 @@ def snapshot_image(combined, viewer, coeff):
 
 
 def run(args):
-    session = SurfaceReconstructionSession(args.config, args.row_direction)
+    with single_image_fitting() if args.image is not None else nullcontext():
+        session = SurfaceReconstructionSession(args.config, args.row_direction)
     config, ids, xy = session.config, session.ids, session.xy
     source = (
         args.image
@@ -608,12 +617,13 @@ def run(args):
                         segment,
                     )
                 )
-                shape = viewer.render(coeff, info, fps_smooth)
+                vertices = viewer.evaluate_vertices(coeff) if coeff is not None else None
+                shape = viewer.render(vertices, points, info, fps_smooth)
                 combined = np.hstack((overlay, shape))
                 save_points(pw, frame_index, timestamp, segment, result, points, xy)
                 if is_image:
                     if coeff is not None:
-                        viewer.save_obj(output / "surface.obj", coeff)
+                        viewer.save_obj(output / "surface.obj", vertices)
                     summary["image_diagnostics"] = dict(info, error=error)
                 elif not args.no_record:
                     if video_writer is None:
@@ -633,7 +643,7 @@ def run(args):
                     and coeff is not None
                     and info["status"] != "ambiguous"
                 ):
-                    snapshot = snapshot_image(combined, viewer, coeff)
+                    snapshot = snapshot_image(combined, viewer, coeff, vertices)
                     if not cv2.imwrite(str(snapshot_path), snapshot):
                         raise OSError(f"Cannot write snapshot PNG: {snapshot_path}")
                     snapshot_saved = True

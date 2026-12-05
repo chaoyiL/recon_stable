@@ -4,7 +4,17 @@ Python 上位机配置灯带布局和颜色，通过串口发送整帧 RGB；Ard
 
 ## 配置和运行
 
-仓库根目录的 `config.yaml` 中，`led_controller` 指定四边灯珠数量、空出数量和输出校正。默认上、下各 9 颗，左、右各 4 颗，开头空出 3 颗。也可以改为：
+仓库根目录的 `config.yaml` 中，`lightfield.default_preset` 指向 2026-11-24 的 6.25 mm 光场。灯控界面启动时加载预设，并在配置串口可用时自动连接 Arduino。`uv run capture` 在打开相机前发送预设并等待刷新确认。预设文件中的布局和 RGB PWM 用于实际输出。
+
+| 预设 | 文件 | 开头空出 |
+| --- | --- | ---: |
+| 默认 | [slope_625mm_20261124_preset.json](../optical_optimize/slope_625mm_20261124_preset.json) | 1 颗 |
+| lightfield1 | [lightfield1_preset.json](../optical_optimize/lightfield1_preset.json) | 1 颗 |
+| lightfield2 | [lightfield2_preset.json](../optical_optimize/lightfield2_preset.json) | 3 颗 |
+
+用 `--lightfield lightfield1` 或 `--lightfield lightfield2` 选择历史光场。`uv run capture --keep-lightfield` 适合已手动调好灯光的采集。`lightfield.port` 指定灯带串口。
+
+`led_controller` 指定手动布局的四边灯珠数量、空出数量和输出校正。当前手动配置为上、下各 9 颗，左、右各 4 颗，开头空出 1 颗。例如 34 颗的布局可以写成以下配置。
 
 ```yaml
 led_controller:
@@ -26,7 +36,7 @@ uv sync --locked
 uv run python -m hardware.led_controller
 ```
 
-命令行可以覆盖 YAML 中的数量：
+命令行可以切换到自定义的手动布局。
 
 ```bash
 uv run python -m hardware.led_controller --top 12 --right 5 --bottom 12 --left 5 --skip 2
@@ -46,15 +56,15 @@ uv run python -m hardware.led_controller --top 12 --right 5 --bottom 12 --left 5
 
 按钮显示实际灯带索引。例如 `skip: 2` 时，第一颗可调灯珠编号为 2。空出段不参与颜色编辑，整体亮度和“应用到全部”也不会使其点亮。
 
-选择灯珠后可以调整 RGB 和单颗亮度；整体亮度作用于四边全部灯珠。默认配色保持左蓝、右绿、上边红色叠加蓝绿渐变、下边蓝绿渐变，渐变按各边数量重新计算。“恢复默认”重新生成当前布局的配色。
+选择灯珠后可以调整 RGB 和单颗亮度，整体亮度作用于四边全部灯珠。“恢复默认”恢复启动时加载的预设、布局和亮度。手动布局使用左蓝、右绿、上边红色叠加蓝绿渐变、下边蓝绿渐变的默认配色。
 
 ## 胶皮颜色校正
 
-`brightness` 设置启动时的整体亮度，取整数 0–100；`rgb_scale` 按 R、G、B 顺序设置三个 0–1 的固定输出系数。省略时分别为 100 和 `[1, 1, 1]`。按钮和调色板表示逻辑颜色，发送时才应用输出校正；界面显示当前固定系数。
+手动布局的 `brightness` 设置初始整体亮度，取整数 0–100。`rgb_scale` 按 R、G、B 顺序设置三个 0–1 的固定输出系数。省略时分别为 100 和 `[1, 1, 1]`。载入 PWM 预设时，界面初始亮度为 100%，输出系数为 `[1, 1, 1]`，使原始 PWM 值直接输出。
 
 当前配置使用整体亮度 30%、`rgb_scale: [1.0, 1.0, 0.35]`，配合相机曝光 20、白平衡 6500 K、背光补偿 0。该组合已在当前安装下实拍验证，保留四边彩色分布并减少胶皮蓝通道饱和。它是整套灯光、胶皮和相机的经验校正，不能直接迁移到另一套设备。完整证据见 [偏蓝诊断与调整记录](../docs/color_balance.md)。
 
-启动控制器并连接 Arduino 后，再运行 `uv run capture`。采集默认将线性 RGB 编码为 sRGB 预览，按 `l` 可切换未编码的线性数值预览。PNG 和录像保存相机原始编码帧。更换灯光或相机参数后，应在同一设置下重新采集参考图、法向标定图并重新拟合 LUT。
+`uv run capture` 独立连接 Arduino 加载光场，确认后释放串口，再启动相机。采集预览显示线性 RGB，静态图和录像逐帧保存为 float32 线性 RGB NPZ。灯控界面正在连接时，可断开后由采集程序加载预设，也可用 `--keep-lightfield` 沿用当前灯光。
 
 ## Arduino 固件和发送
 

@@ -5,10 +5,33 @@ isometry. This is a numerical approximation, not a reproduction of a paper.
 Temporal priors follow a newly estimated rigid pose, never a fixed camera plane.
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import partial
+from math import factorial
+
 import cv2
 import numpy as np
-from scipy.optimize import least_squares
-from math import factorial
+
+if __package__:
+    from ._surface_candidates import solve_candidate, solve_cold_candidates
+    from ._surface_objective import SurfaceObjective
+else:
+    from _surface_candidates import solve_candidate, solve_cold_candidates
+    from _surface_objective import SurfaceObjective
+
+
+_single_image = ContextVar("surface_single_image", default=False)
+
+
+@contextmanager
+def single_image_fitting():
+    """Create models for a one-off image without starting workers or a compiler."""
+    token = _single_image.set(True)
+    try:
+        yield
+    finally:
+        _single_image.reset(token)
 
 
 class SurfaceModel:
@@ -22,6 +45,7 @@ class SurfaceModel:
             temporal_sigma_mm=3.0,
             max_nfev=35,
             initialization_nfev=70,
+            initialization_workers=4,
             max_reprojection_px=1.5,
             max_metric_error=0.08,
         )
@@ -32,6 +56,11 @@ class SurfaceModel:
         for key in ("max_nfev", "initialization_nfev"):
             if int(self.options[key]) != self.options[key]:
                 raise ValueError(f"{key} must be an integer")
+        workers = self.options["initialization_workers"]
+        if isinstance(workers, bool) or not isinstance(workers, (int, np.integer)):
+            raise ValueError("initialization_workers must be a positive integer")
+        self.options["initialization_workers"] = int(workers)
+        self._single_image = _single_image.get()
         self.center = self.xy.mean(0)
         self.half = np.ptp(self.xy, axis=0) / 2
         if np.any(self.half <= 0) or not np.isfinite(self.xy).all():
@@ -45,6 +74,10 @@ class SurfaceModel:
         samples = np.column_stack((xx.ravel(), yy.ravel()))
         self.Dx, self.Dy = self.basis(samples, 1, 0), self.basis(samples, 0, 1)
         self.dense_basis = self.basis(samples)
+        self._objective = SurfaceObjective(
+            self.B, self.Dx, self.Dy, self.dense_basis, self.powers,
+            self.camera, self.distortion, self.options,
+        )
         self.previous = None
         self.alternative = None
 
@@ -118,63 +151,9 @@ class SurfaceModel:
         return output
 
     def residual_function(self, pixels, visible, confidence, prior):
-        opt = self.options
-        B = self.B[visible]
-        normalized = cv2.undistortPoints(
-            np.ascontiguousarray(pixels[visible, None, :]), self.camera, self.distortion
-        ).reshape(-1, 2)
-        focal = np.array([self.camera[0, 0], self.camera[1, 1]])
-        weight = (
-            np.sqrt(np.maximum(confidence[visible], 0.15))[:, None] * focal / opt["pixel_sigma"]
-        )
-        # Weak higher-order coefficient regularization removes unsupported wrinkles.
-        reg = np.array([0.015 if i + j >= 3 else 0.0 for i, j in self.powers])
-
-        def evaluate(vector, jac=False):
-            coeff = vector.reshape(16, 3)
-            Q = B @ coeff
-            z = np.maximum(Q[:, 2], 0.1)
-            U, V = self.Dx @ coeff, self.Dy @ coeff
-            if not jac:
-                terms = [
-                    ((Q[:, :2] / z[:, None] - normalized) * weight).ravel(),
-                    (np.sum(U * U, axis=1) - 1) / 2 / opt["metric_sigma"],
-                    (np.sum(V * V, axis=1) - 1) / 2 / opt["metric_sigma"],
-                    np.sum(U * V, axis=1) / opt["metric_sigma"],
-                    (reg[:, None] * coeff).ravel(),
-                    np.maximum(1 - self.dense_basis @ coeff[:, 2], 0) * 10,
-                ]
-                if prior is not None:
-                    terms.append(((self.B @ coeff - prior) / opt["temporal_sigma_mm"]).ravel())
-                return np.concatenate(terms)
-            J = np.zeros((len(B), 2, 16, 3))
-            J[:, 0, :, 0] = B / z[:, None] * weight[:, 0, None]
-            J[:, 1, :, 1] = B / z[:, None] * weight[:, 1, None]
-            J[:, 0, :, 2] = -B * (Q[:, 0] / z**2 * weight[:, 0])[:, None]
-            J[:, 1, :, 2] = -B * (Q[:, 1] / z**2 * weight[:, 1])[:, None]
-            terms = [
-                J.reshape(-1, 48),
-                (self.Dx[:, :, None] * U[:, None, :] / opt["metric_sigma"]).reshape(-1, 48),
-                (self.Dy[:, :, None] * V[:, None, :] / opt["metric_sigma"]).reshape(-1, 48),
-                (
-                    (self.Dx[:, :, None] * V[:, None, :] + self.Dy[:, :, None] * U[:, None, :])
-                    / opt["metric_sigma"]
-                ).reshape(-1, 48),
-                np.diag(np.repeat(reg, 3)),
-            ]
-            positive = np.zeros((len(self.dense_basis), 16, 3))
-            positive[:, :, 2] = (
-                -10 * self.dense_basis * ((self.dense_basis @ coeff[:, 2]) < 1)[:, None]
-            )
-            terms.append(positive.reshape(-1, 48))
-            if prior is not None:
-                terms.append(
-                    np.einsum("ij,ab->iajb", self.B, np.eye(3)).reshape(-1, 48)
-                    / opt["temporal_sigma_mm"]
-                )
-            return np.vstack(terms)
-
-        return evaluate
+        return self._objective.frame(
+            pixels, visible, confidence, compile_native=not self._single_image,
+        ).evaluator(prior)
 
     @property
     def minimum_observations(self) -> int:
@@ -204,25 +183,34 @@ class SurfaceModel:
             if self.alternative is not None:
                 alternate = self.pose(self.B @ self.alternative, pixels, visible)
                 seeds.append(np.linalg.lstsq(self.B, alternate, rcond=None)[0])
-        scoring = self.residual_function(pixels, visible, confidence, None)
+        if getattr(self.residual_function, "__func__", None) is SurfaceModel.residual_function:
+            evaluator = self._objective.frame(
+                pixels, visible, confidence, compile_native=not self._single_image,
+            ).evaluator
+        else:
+            evaluator = partial(self.residual_function, pixels, visible, confidence)
+        scoring = evaluator(None)
+        solver_options = dict(
+            f_scale=2.0,
+            max_nfev=self.options["initialization_nfev" if initializing else "max_nfev"],
+            ftol=1e-5,
+            xtol=1e-5,
+            gtol=1e-5,
+        )
+        if initializing:
+            candidates = solve_cold_candidates(
+                scoring, seeds, solver_options,
+                workers=1 if self._single_image else self.options["initialization_workers"],
+            )
+        else:
+            # Each competing shape follows its own pose-aligned prior.
+            candidates = [
+                solve_candidate(evaluator(self.B @ seed), seed, solver_options, temporal=True)
+                for seed in seeds
+            ]
         results = []
         preferred = None
-        for index, seed in enumerate(seeds):
-            # Each hypothesis has its own pose-aligned prior; do not suppress alternatives toward the winner.
-            own_prior = self.B @ seed if prior is not None else None
-            evaluate = self.residual_function(pixels, visible, confidence, own_prior)
-            result = least_squares(
-                evaluate,
-                seed.ravel(),
-                jac=lambda x: evaluate(x, True),
-                method="trf",
-                loss="soft_l1",
-                f_scale=2.0,
-                max_nfev=self.options["initialization_nfev" if initializing else "max_nfev"],
-                ftol=1e-5,
-                xtol=1e-5,
-                gtol=1e-5,
-            )
+        for index, result in enumerate(candidates):
             if np.isfinite(result.x).all():
                 residual = scoring(result.x)
                 result.cost = float(4 * np.sum(np.sqrt(1 + (residual / 2) ** 2) - 1))

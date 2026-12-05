@@ -106,7 +106,7 @@ def _build_report(source, results, *, threshold_mm, min_region_points,
             sphere_radii_mm=[result.radius_mm for result in results],
             sphere_fit='expand candidate points from deepest to shallowest displacement; '
                        'independent fixed-radius radial least squares; '
-                       'accept the first stable RMSE window',
+                       'accept the first center-stable window',
             selection_file='fit_selection.npz',
             depth_scan_options=results[0].selection['convergence_options'],
             projection='nearest supported point on the baseline surface; direction points from surface to sphere center',
@@ -196,7 +196,7 @@ def _write_depth_scan(output: Path, results: list[ContactResult]) -> None:
         definition='d = displacement - minimum candidate displacement, in mm; '
                    'include every photometric candidate with offset <= d',
         convergence='first window of stable_steps + 1 successful fits with new points at '
-                    'each regular step; max(RMSE)-min(RMSE) <= max(atol, mean(RMSE)*rtol)',
+                    'each regular step; max(||center - mean(center)||) <= center_drift_tol_mm',
         contacts=[dict(contact=result.contact.index, status=result.selection['method'],
                        converged_depth_mm=result.selection['converged_depth_mm'],
                        converged_rmse_mm=result.selection['converged_rmse_mm'],

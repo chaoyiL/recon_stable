@@ -1,10 +1,15 @@
-"""Display saved local reconstruction geometry and signed displacement in mm."""
+"""Display saved local reconstruction geometry, displacement, and shaded relief."""
 from __future__ import annotations
 
 from pathlib import Path
 
 import numpy as np
+
+from reconstruction.relief import shaded_relief
 from utils.surface_geometry import surface_grid_curve_lengths
+
+
+_PREVIEW_SIZE = (15, 6)
 
 
 def _surface_quads(xyz, displacement, valid, maximum_samples=90):
@@ -26,13 +31,14 @@ def _surface_quads(xyz, displacement, valid, maximum_samples=90):
     return quads[clear], colors[clear]
 
 
-def _surface_height_width_ratio(xyz: np.ndarray, valid: np.ndarray) -> float:
-    """Use physical lengths, retaining grid proportions for degenerate previews."""
+def _preview_geometry(xyz: np.ndarray, valid: np.ndarray) -> tuple[float, tuple[float, float]]:
+    """Return physical aspect and relief step lengths, or use grid proportions."""
+    rows, columns = valid.shape
     try:
         width, height = surface_grid_curve_lengths(xyz, valid)
     except ValueError:
-        return valid.shape[0]/valid.shape[1]
-    return height/width
+        return rows / columns, (1., 1.)
+    return height / width, (height / (rows - 1), width / (columns - 1))
 
 
 def create_reconstruction_figure(
@@ -40,11 +46,14 @@ def create_reconstruction_figure(
     displacement: np.ndarray,
     valid_mask: np.ndarray,
     *,
+    inferred_mask: np.ndarray | None = None,
+    photometric_valid_mask: np.ndarray | None = None,
+    boundary_mask: np.ndarray | None = None,
     figure=None,
 ):
-    """Plot camera XYZ and signed normal displacement in mm.
+    """Plot camera XYZ, signed displacement in mm, and a shaded relief.
 
-    Both panels use the geometry mask, including displacement inferred at markers.
+    All panels use the geometry mask, including displacement inferred at markers.
     This function builds a figure without opening a native GUI window.
     """
     from matplotlib import colormaps
@@ -62,13 +71,21 @@ def create_reconstruction_figure(
     valid = valid & np.isfinite(xyz).all(axis=-1) & np.isfinite(displacement)
     if not valid.any():
         raise ValueError('Reconstruction contains no valid geometry to display')
+    if inferred_mask is None and photometric_valid_mask is not None:
+        inferred_mask = ~np.asarray(photometric_valid_mask, bool)
+    inferred = None if inferred_mask is None else np.asarray(inferred_mask, bool)
+    boundary = None if boundary_mask is None else np.asarray(boundary_mask, bool)
+    if any(mask is not None and mask.shape != valid.shape for mask in (inferred, boundary)):
+        raise ValueError('Relief masks must match the XYZ grid')
+    aspect, spacing = _preview_geometry(xyz, valid)
 
     if figure is None:
-        figure = Figure(figsize=(12, 6), layout='constrained')
+        figure = Figure(figsize=_PREVIEW_SIZE, layout='constrained')
     figure.suptitle('Local surface reconstruction')
-    grid = figure.add_gridspec(1, 2, width_ratios=(1.5, 1), wspace=.25)
+    grid = figure.add_gridspec(1, 3, width_ratios=(1.5, 1, 1), wspace=.15)
     surface_axis = figure.add_subplot(grid[0, 0], projection='3d')
     displacement_axis = figure.add_subplot(grid[0, 1])
+    relief_axis = figure.add_subplot(grid[0, 2])
     limit = max(float(np.max(np.abs(displacement[valid]))), 1e-6)
     normalization = Normalize(-limit, limit)
     cmap = colormaps['coolwarm']
@@ -97,11 +114,18 @@ def create_reconstruction_figure(
     displacement_image = displacement_axis.imshow(
         np.ma.array(displacement, mask=~valid), cmap=cmap, norm=normalization,
         origin='upper', interpolation='nearest', aspect='auto')
-    displacement_axis.set_box_aspect(_surface_height_width_ratio(xyz, valid))
+    displacement_axis.set_box_aspect(aspect)
     displacement_axis.set_title('Normal displacement (mm)')
     figure.colorbar(displacement_image, ax=displacement_axis, shrink=.75, label='mm')
     displacement_axis.set(xlabel='Material grid column', ylabel='Material grid row')
     displacement_axis.set_facecolor('#454545')
+
+    relief = shaded_relief(displacement, valid, spacing, inferred_mask=inferred, boundary_mask=boundary)
+    relief_axis.imshow(relief, cmap='gray', vmin=0, vmax=1, origin='upper', aspect='auto')
+    relief_axis.set_box_aspect(aspect)
+    relief_axis.set(title='Shaded relief', xlabel='Material grid column', ylabel='Material grid row')
+    relief_axis.set_facecolor('#454545')
+
     figure.supxlabel(
         f'Normal displacement: {displacement[valid].min():+.4f} to '
         f'{displacement[valid].max():+.4f} mm; positive = along baseline normal')
@@ -117,11 +141,13 @@ def view_reconstruction(
     """Read a local reconstruction NPZ; optionally save a figure and open a viewer."""
     source = Path(path).expanduser()
     fields = ('xyz_out', 'displacement', 'valid_mask')
+    optional_fields = ('inferred_mask', 'photometric_valid_mask', 'boundary_mask')
     with np.load(source, allow_pickle=False) as data:
         missing = set(fields)-set(data.files)
         if missing:
             raise ValueError(f'{source} is not a reconstruction result; missing {", ".join(sorted(missing))}')
         arrays = {key: data[key] for key in fields}
+        arrays.update({key: data[key] for key in optional_fields if key in data.files})
     output = Path(image_output).expanduser() if image_output is not None else None
     if output is not None:
         if output.resolve() == source.resolve() or output.suffix.lower() not in {'.png', '.jpg', '.jpeg', '.svg', '.pdf'}:
@@ -130,7 +156,7 @@ def view_reconstruction(
     figure = None
     if show:
         import matplotlib.pyplot as plt
-        figure = plt.figure(figsize=(12, 6), layout='constrained')
+        figure = plt.figure(figsize=_PREVIEW_SIZE, layout='constrained')
     try:
         figure = create_reconstruction_figure(**arrays, figure=figure)
         if output is not None:

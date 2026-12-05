@@ -12,10 +12,12 @@ from tkinter import colorchooser, messagebox, ttk
 import serial
 from serial.tools import list_ports
 
+from hardware.led_presets import LedPreset, load_led_preset, resolve_lightfield
 from hardware.led_protocol import (
     BAUD, LAYOUT_FIELDS, MAX_LED_COUNT, LedLayout, LedSettings, default_colors, encode_frame,
 )
-from utils.config import ConfigError, load_config
+from hardware.led_transport import write_frame
+from utils.config import load_config
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[1] / "config.yaml"
 
@@ -26,6 +28,9 @@ class LedController(tk.Tk):
         layout: LedLayout | None = None,
         brightness: int = 100,
         rgb_scale: tuple[float, float, float] = (1.0, 1.0, 1.0),
+        *,
+        preset: LedPreset | None = None,
+        startup_port: str | None = None,
     ):
         super().__init__()
         settings = LedSettings(
@@ -41,16 +46,17 @@ class LedController(tk.Tk):
         self.option_add("*Dialog.msg.wrapLength", 520)
         self.option_add("*Dialog.dtl.wrapLength", 520)
 
-        self.layout = settings.layout
-        self.rgb_scale = settings.rgb_scale
-        self.leds = default_colors(self.layout)
+        self.preset = preset
+        self.layout = preset.layout if preset else settings.layout
+        self.rgb_scale = (1.0, 1.0, 1.0) if preset else settings.rgb_scale
+        self.leds = list(preset.colors) if preset else default_colors(self.layout)
         self.ser = None
         self.ready = False
         self.ready_after_id = None
         self.send_after_id = None
         self.selected = 0
         self.buttons = []
-        self.global_brightness = tk.IntVar(value=settings.brightness)
+        self.global_brightness = tk.IntVar(value=100 if preset else settings.brightness)
 
         self._build_connection_bar()
         self._build_layout_controls()
@@ -59,6 +65,9 @@ class LedController(tk.Tk):
         self._build_actions()
         self._select_led(0)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        if startup_port and (startup_port in self.port_box["values"] or Path(startup_port).exists()):
+            self.port_var.set(startup_port)
+            self.after_idle(self._toggle_connection)
 
     def _build_connection_bar(self):
         bar = ttk.Frame(self, padding=6)
@@ -213,7 +222,18 @@ class LedController(tk.Tk):
             ttk.Button(frame, text=text, command=command).pack(side="left", padx=4)
 
     def _reset_default(self):
-        self.leds = default_colors(self.layout)
+        if self.preset:
+            self.leds = list(self.preset.colors)
+            self.global_brightness.set(100)
+            self.global_label.config(text="100%")
+            if self.layout != self.preset.layout:
+                self.layout = self.preset.layout
+                self.selected = 0
+                for name, variable in self.layout_vars.items():
+                    variable.set(str(getattr(self.layout, name)))
+                self._rebuild_led_grid()
+        else:
+            self.leds = default_colors(self.layout)
         self._refresh_colors()
         self._send_frame()
 
@@ -234,7 +254,7 @@ class LedController(tk.Tk):
             messagebox.showwarning("提示", "请先选择串口", parent=self)
             return
         try:
-            self.ser = serial.Serial(port, BAUD, timeout=0.5, write_timeout=1)
+            self.ser = serial.Serial(port, BAUD, timeout=0.5, write_timeout=1, exclusive=True)
         except serial.SerialException as error:
             messagebox.showerror(
                 "连接失败", f"无法打开串口 {port}。", detail=str(error), parent=self,
@@ -335,10 +355,7 @@ class LedController(tk.Tk):
             rgb_scale=self.rgb_scale,
         )
         try:
-            self.ser.reset_input_buffer()
-            if self.ser.write(frame) != len(frame):
-                raise serial.SerialTimeoutException("数据帧未完整发送")
-            ack = self.ser.read(1)
+            ack = write_frame(self.ser, frame)
         except serial.SerialException as error:
             self._disconnect()
             self.status_var.set(f"发送失败：{error}")
@@ -356,6 +373,7 @@ class LedController(tk.Tk):
 def main() -> None:
     parser = argparse.ArgumentParser(description="配置并控制四边 WS2812 灯带")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH, help="YAML 配置文件")
+    parser.add_argument("--lightfield", help="选择光场预设名称或 JSON 文件")
     for name in LAYOUT_FIELDS:
         parser.add_argument(f"--{name}", type=int, help=f"覆盖 led_controller.{name}")
     args = parser.parse_args()
@@ -364,10 +382,17 @@ def main() -> None:
             load_config(args.config).get("led_controller", {}),
         )
         overrides = {name: getattr(args, name) for name in LAYOUT_FIELDS if getattr(args, name) is not None}
-        layout = replace(settings.layout, **overrides)
-    except (ConfigError, ValueError) as error:
+        path, port = (None, None) if overrides and args.lightfield is None else resolve_lightfield(
+            args.config, args.lightfield
+        )
+        preset = load_led_preset(path) if path is not None else None
+        layout = replace(preset.layout if preset else settings.layout, **overrides)
+        if preset and layout != preset.layout:
+            raise ValueError("命令行灯珠布局与光场预设不一致")
+    except (OSError, ValueError) as error:
         parser.error(str(error))
-    LedController(layout, settings.brightness, settings.rgb_scale).mainloop()
+    LedController(layout, settings.brightness, settings.rgb_scale,
+                  preset=preset, startup_port=port if preset else None).mainloop()
 
 
 if __name__ == "__main__":

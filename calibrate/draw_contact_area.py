@@ -10,16 +10,11 @@ from calibrate.utils.norm_pipeline import (
     CalibrationSettings,
     FrameCalibrationData,
     FrameCalibrationError,
-    _coordinate_metadata,
-    _reference_sampling_grid_values,
-    _save_npz,
-    finalize_observed_image,
     load_frame_calibration_data,
     load_manifest,
     parse_settings,
     run_prepare,
 )
-from utils.calibration_store import create_run, stage_reference_chart
 from utils.config import get_curvature_smoothing_half_width_mm, load_config
 from utils.region_annotations import load_regions, save_regions
 
@@ -50,6 +45,8 @@ def collect_contact_records(
     settings: CalibrationSettings, manifest: dict, anchor: FrameCalibrationData
 ) -> list[dict]:
     """Recompute the final base and sphere labels for each accepted annotation."""
+    from optical_learning.calibration import load_contact_record
+
     regions = load_regions(settings.annotations_file, image_root=manifest['image_root'])
     accepted = [
         entry for entry in manifest['images'] if entry['status'] == 'prepared'
@@ -63,12 +60,8 @@ def collect_contact_records(
     records = []
     for entry in accepted:
         key = entry['key']
-        path = settings.work_dir / 'prepared' / f"{entry['index']:06d}.npz"
-        prepared = load_frame_calibration_data(path, settings)
-        if prepared.image_key != key or prepared.image_index != entry['index']:
-            raise ValueError(f'{key} 的几何缓存与清单不一致，请用 --images 指定本批图像重新准备')
         try:
-            records.append(finalize_observed_image(prepared, anchor, regions[key], settings))
+            records.append(load_contact_record(entry, regions[key], settings, anchor))
         except FrameCalibrationError as error:
             raise ValueError(f'{key} 的标注需复核：{error}。可用 --edit 重开标注。') from error
         print(f"标注 {key}，球面有效样本 {records[-1]['metrics']['sample_count']}", flush=True)
@@ -78,7 +71,7 @@ def collect_contact_records(
 def train(
     config: Path, settings: CalibrationSettings, lut_workspace: Path, background_workspace: Path
 ) -> dict:
-    from optical_learning.calibration import train_contact_models
+    from optical_learning.calibration import train_model_bundle
 
     manifest = load_manifest(settings)
     anchor = load_frame_calibration_data(settings.work_dir / 'reference_surface.npz', settings)
@@ -86,15 +79,9 @@ def train(
         raise ValueError('几何锚点与清单的材料坐标不一致，请用 --images 指定本批图像重新准备')
     settings = replace(settings, reference_image=anchor.source_image)
     records = collect_contact_records(settings, manifest, anchor)
-    run = create_run(lut_workspace, 'mlp8')
-    stage_reference_chart(run, anchor.chart_file)
-    metadata = _coordinate_metadata(anchor, run.model_file)
-    metadata['reference_image'] = str(anchor.source_image)
-    _save_npz(run.grid_file, **_reference_sampling_grid_values(settings, metadata, output_dir=run.directory))
     smoothing = get_curvature_smoothing_half_width_mm(load_config(config))
-    return train_contact_models(
-        records, settings, run.directory,
-        background_directory=background_workspace / run.directory.name,
+    return train_model_bundle(
+        records, settings, anchor, lut_workspace=lut_workspace, background_workspace=background_workspace,
         curvature_smoothing_half_width_mm=smoothing,
     )
 

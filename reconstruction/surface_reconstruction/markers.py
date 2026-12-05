@@ -2,11 +2,18 @@
 
 import argparse
 from dataclasses import dataclass
+from functools import lru_cache
+import math
 from pathlib import Path
 import sys
 
 import cv2
 import numpy as np
+
+try:
+    from . import _marker_native
+except ImportError:  # Direct execution from this directory.
+    import _marker_native
 
 try:
     from utils.color_difference import bgr8_to_linear_rgb
@@ -70,45 +77,75 @@ def _has_cross_indents(component):
     return defects is not None and np.count_nonzero(defects.reshape(-1, 4)[:, 3] >= 256) >= 2
 
 
-def _component_candidates(binary, contrast, roi_rect):
+def _component_candidates(binary, contrast, roi_rect, *, feature_cache=None):
     x, y, w, h = map(int, roi_rect)
     crop = binary[y:y+h, x:x+w].copy()
-    n, labels, stats, _ = cv2.connectedComponentsWithStats(crop, connectivity=8)
+    # Foreground pixels bound the number of labels, including provisional labels.
+    # Keep one additional label for background; otherwise OpenCV needs CV_32S.
+    use_u16 = cv2.countNonZero(crop) < np.iinfo(np.uint16).max
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(
+        crop, connectivity=8, ltype=cv2.CV_16U if use_u16 else cv2.CV_32S)
+    left, top, width, height, area = stats.T
+    keep = ((area >= MIN_AREA) & (area <= MAX_AREA)
+            & (width >= MIN_WIDTH) & (width <= MAX_WIDTH)
+            & (height >= MIN_HEIGHT) & (height <= MAX_HEIGHT)
+            & (left > 0) & (top > 0) & (left + width < w) & (top + height < h))
+    keep[0] = False
+    candidates = np.flatnonzero(keep)
+    widths, heights, areas = width[candidates], height[candidates], area[candidates]
+    ratios = widths / heights
+    fill = areas / (widths * heights)
+    candidates = candidates[(ratios >= 0.15) & (ratios <= 6.0) & (fill <= 0.8)]
+    native = None
+    if (contrast.ndim == 2 and contrast.shape == binary.shape
+            and x >= 0 and y >= 0 and x + w <= binary.shape[1] and y + h <= binary.shape[0]):
+        native = _marker_native.component_stats(labels, stats, contrast, x, y, candidates)
     centers, debug, components = [], [], []
-    for label in range(1, n):
+    for index, label in enumerate(candidates):
         left, top, width, height, area = map(int, stats[label])
-        if not (
-            MIN_AREA <= area <= MAX_AREA
-            and MIN_WIDTH <= width <= MAX_WIDTH
-            and MIN_HEIGHT <= height <= MAX_HEIGHT
-        ):
+        if native is None:
+            component = labels[top:top+height, left:left+width] == label
+        else:
+            masks, points, sums, mask_offsets, point_offsets = native
+            begin = mask_offsets[index]
+            component = masks[begin:begin + width*height].view(bool).reshape(height, width)
+        # A component fully inside the ROI has the same pixels and contrast in
+        # every ROI containing it; the per-ROI border and size checks still run.
+        key = (x+left, y+top, width, height, component.tobytes())
+        if feature_cache is not None and key in feature_cache:
+            feature = feature_cache[key]
+        else:
+            if native is None:
+                patch = contrast[y+top:y+top+height, x+left:x+left+width]
+                peak = float(patch[component].max())
+            else:
+                peak = float(sums[index, 0])
+            if peak < MIN_PEAK_CONTRAST or not _has_cross_indents(component):
+                feature = None
+            else:
+                if native is None:
+                    yy, xx = np.nonzero(component)
+                    weights = patch[component].astype(float)
+                    cx = x + left + float(np.average(xx, weights=weights))
+                    cy = y + top + float(np.average(yy, weights=weights))
+                    component_points = np.column_stack((xx+x+left, yy+y+top))
+                else:
+                    _, total, sumx, sumy = map(int, sums[index])
+                    cx = x + left + float(sumx / total)
+                    cy = y + top + float(sumy / total)
+                    begin = point_offsets[index]
+                    component_points = points[begin:begin + area]
+                info = dict(area=area, width=width, height=height, peak_contrast=peak,
+                            center=(cx, cy), bbox=(x+left, y+top, width, height))
+                feature = cx, cy, component_points, info
+            if feature_cache is not None:
+                feature_cache[key] = feature
+        if feature is None:
             continue
-        # Partial border fragments can look like small crosses after ROI clipping.
-        if left == 0 or top == 0 or left + width >= w or top + height >= h:
-            continue
-        if not 0.15 <= width / height <= 6.0:
-            continue
-        # Solid occluders are not cross-shaped even when their size and
-        # contrast match a marker. Leave room for thick or distorted arms.
-        if area / (width * height) > 0.8:
-            continue
-        component = labels[top:top+height, left:left+width] == label
-        patch = contrast[y+top:y+top+height, x+left:x+left+width]
-        peak = float(patch[component].max())
-        if peak < MIN_PEAK_CONTRAST or not _has_cross_indents(component):
-            continue
-        yy, xx = np.nonzero(component)
-        # Local darkness weights reduce the effect of nonuniform illumination.
-        weights = patch[component].astype(float)
-        cx = x + left + float(np.average(xx, weights=weights))
-        cy = y + top + float(np.average(yy, weights=weights))
-        points = np.column_stack((xx+x+left, yy+y+top))
+        cx, cy, component_points, info = feature
         centers.append([cx, cy])
-        components.append(points)
-        debug.append(
-            dict(area=area, width=width, height=height, peak_contrast=peak,
-                 center=(cx, cy), bbox=(x+left, y+top, width, height))
-        )
+        components.append(component_points)
+        debug.append(info)
     if len(debug) >= 8:
         sizes = np.asarray([(item["width"], item["height"]) for item in debug], dtype=float)
         min_size = np.maximum((MIN_WIDTH, MIN_HEIGHT), 0.5 * np.median(sizes, axis=0))
@@ -145,47 +182,167 @@ def _fragmented_cross(component, binary, contrast):
     return center, info, points
 
 
-def _analyze_components(gray, roi_rect):
+class _ComponentAnalysis:
+    """Keep whole-image filters and ROI-specific component results for one channel."""
+
+    def __init__(self, gray):
+        self.gray = gray
+        self.binary = None
+        self.contrast = None
+        self.closed = None
+        self.regions = {}
+        self.features = {}
+
+    def prepare(self):
+        """Compute whole-frame filters once; ROI-specific work remains separate."""
+        if self.binary is not None:
+            return
+        gray = self.gray
+        binary = cv2.adaptiveThreshold(
+            gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV,
+            LOCAL_BLOCK_SIZE, LOCAL_THRESHOLD_C,
+        )
+        contrast = cv2.morphologyEx(
+            gray, cv2.MORPH_BLACKHAT,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)),
+        )
+        closed = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        self.binary, self.contrast, self.closed = binary, contrast, closed
+
+    def analyze(self, roi_rect):
+        x, y, w, h = map(int, roi_rect)
+        roi = (x, y, w, h)
+        gray = self.gray
+        if x < 0 or y < 0 or w < 3 or h < 3 or x + w > gray.shape[1] or y + h > gray.shape[0]:
+            raise ValueError("ROI must be a positive rectangle inside the image")
+        if roi in self.regions:
+            return self.regions[roi]
+        self.prepare()
+        binary, contrast = self.binary, self.contrast
+        centers, crop, debug, components = _component_candidates(
+            binary, contrast, roi, feature_cache=self.features)
+
+        # Connected components and size filtering remain ROI-specific. Closing
+        # proposes connections; returned marker pixels use the original binary.
+        _, _, _, proposals = _component_candidates(
+            self.closed, contrast, roi, feature_cache=self.features)
+        accepted_pixels = np.zeros(gray.shape, np.bool_)
+        for component in components:
+            accepted_pixels[component[:, 1], component[:, 0]] = True
+        for component in proposals:
+            if accepted_pixels[component[:, 1], component[:, 0]].any():
+                continue
+            recovered = _fragmented_cross(component, binary, contrast)
+            if recovered is None:
+                continue
+            center, info, points = recovered
+            if len(centers) and np.any(np.linalg.norm(centers-center, axis=1)
+                                       < max(3., .5 * min(info["width"], info["height"]))):
+                continue
+            centers = np.vstack((centers, center))
+            debug.append(info)
+            components.append(points)
+            accepted_pixels[points[:, 1], points[:, 0]] = True
+        result = centers, crop, debug, components
+        self.regions[roi] = result
+        return result
+
+
+def prepare_marker_channel(gray, *, full_frame=False):
+    """Preprocess an immutable H x W uint8 channel independently of a frame cache.
+
+    ``full_frame=True`` also detects components for the whole image. The result
+    may be merged into its frame cache after the worker finishes.
+    """
+    prepared = _ComponentAnalysis(gray)
+    prepared.prepare()
+    if full_frame:
+        height, width = gray.shape
+        prepared.analyze((0, 0, width, height))
+    return prepared
+
+
+class MarkerFrameCache:
+    """Reusable marker preprocessing for one immutable H x W BGR8 frame.
+
+    Create a fresh instance for each image. The BGR array and arrays returned by
+    its channel properties must remain unchanged while the cache is in use.
+    """
+
+    def __init__(self, tracking_bgr):
+        self.tracking_bgr = tracking_bgr
+        self.gray = cv2.cvtColor(tracking_bgr, cv2.COLOR_BGR2GRAY)
+        self._gray_components = _ComponentAnalysis(self.gray)
+        self._strongest_channel = None
+        self._strongest_components = None
+
+    @classmethod
+    def from_linear_rgb(cls, frame_linear_rgb):
+        return cls(linear_rgb_to_tracking_bgr8(frame_linear_rgb))
+
+    @property
+    def strongest_channel(self):
+        if self._strongest_channel is None:
+            if self.tracking_bgr.dtype == np.uint8 and self.tracking_bgr.shape[2] == 3:
+                blue, green, red = cv2.split(self.tracking_bgr)
+                self._strongest_channel = cv2.max(cv2.max(blue, green), red)
+            else:
+                self._strongest_channel = self.tracking_bgr.max(axis=2)
+            self._strongest_components = _ComponentAnalysis(self._strongest_channel)
+        return self._strongest_channel
+
+    def merge_preprocessed(self, prepared):
+        """Merge completed work for this cache's gray or strongest channel.
+
+        Call after the worker has finished and while this cache is otherwise idle.
+        The channel passed to ``prepare_marker_channel`` must be the same object
+        as ``gray`` or ``strongest_channel`` on this cache.
+        """
+        if not isinstance(prepared, _ComponentAnalysis) or prepared.binary is None:
+            raise ValueError("prepared must be a completed marker channel")
+        if prepared.gray is self.gray:
+            target = self._gray_components
+        elif prepared.gray is self._strongest_channel and self._strongest_channel is not None:
+            target = self._strongest_components
+        else:
+            raise ValueError("prepared channel must belong to this frame cache")
+        if target is prepared:
+            return
+        if target.binary is None:
+            target.binary, target.contrast, target.closed = (
+                prepared.binary, prepared.contrast, prepared.closed)
+        for key, feature in prepared.features.items():
+            target.features.setdefault(key, feature)
+        for key, result in prepared.regions.items():
+            target.regions.setdefault(key, result)
+
+    def _components_for(self, gray):
+        if gray is self.gray:
+            return self._gray_components
+        if gray is self._strongest_channel:
+            return self._strongest_components
+        return _ComponentAnalysis(gray)
+
+
+def _resolve_frame_cache(frame_linear_rgb, tracking_bgr, frame_cache):
+    if frame_cache is None:
+        if tracking_bgr is None:
+            tracking_bgr = linear_rgb_to_tracking_bgr8(frame_linear_rgb)
+        return MarkerFrameCache(tracking_bgr)
+    if tracking_bgr is not None and tracking_bgr is not frame_cache.tracking_bgr:
+        raise ValueError("tracking_bgr must be the frame cache's tracking image")
+    return frame_cache
+
+
+def _analyze_components(gray, roi_rect, *, component_cache=None):
     """Find crosses, retaining original foreground pixels across small gaps."""
-    x, y, w, h = map(int, roi_rect)
-    if x < 0 or y < 0 or w < 3 or h < 3 or x + w > gray.shape[1] or y + h > gray.shape[0]:
-        raise ValueError("ROI must be a positive rectangle inside the image")
-    # Compute on the full image so the ROI boundary cannot affect thresholding.
-    binary = cv2.adaptiveThreshold(
-        gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV,
-        LOCAL_BLOCK_SIZE, LOCAL_THRESHOLD_C,
-    )
-    contrast = cv2.morphologyEx(
-        gray, cv2.MORPH_BLACKHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
-    )
-    centers, crop, debug, components = _component_candidates(binary, contrast, roi_rect)
-
-    # Closing proposes connections only. Existing detections and returned marker
-    # pixels use the original binary so a nearby edge cannot change their masks.
-    closed = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
-    _, _, _, proposals = _component_candidates(closed, contrast, roi_rect)
-    accepted_pixels = np.zeros(gray.shape, np.bool_)
-    for component in components:
-        accepted_pixels[component[:, 1], component[:, 0]] = True
-    for component in proposals:
-        if accepted_pixels[component[:, 1], component[:, 0]].any():
-            continue
-        recovered = _fragmented_cross(component, binary, contrast)
-        if recovered is None:
-            continue
-        center, info, points = recovered
-        if len(centers) and np.any(np.linalg.norm(centers-center, axis=1)
-                                   < max(3., .5 * min(info["width"], info["height"]))):
-            continue
-        centers = np.vstack((centers, center))
-        debug.append(info)
-        components.append(points)
-        accepted_pixels[points[:, 1], points[:, 0]] = True
-    return centers, crop, debug, components
+    if component_cache is None:
+        component_cache = _ComponentAnalysis(gray)
+    return component_cache.analyze(roi_rect)
 
 
-def _detect_components(gray, roi_rect):
-    return _analyze_components(gray, roi_rect)[:3]
+def _detect_components(gray, roi_rect, *, component_cache=None):
+    return _analyze_components(gray, roi_rect, component_cache=component_cache)[:3]
 
 
 @dataclass(frozen=True)
@@ -225,18 +382,44 @@ def filter_centers_by_mask(centers, diagnostics, allowed_mask):
     return centers[keep], [item for item, accepted in zip(diagnostics, keep) if accepted]
 
 
-def _marker_search_mask(frame_mask, diagnostics):
+@lru_cache(maxsize=None)
+def _marker_inset_kernel(margin):
+    yy, xx = np.ogrid[-margin:margin+1, -margin:margin+1]
+    return ((xx * xx + yy * yy) <= margin * margin).astype(np.uint8)
+
+
+def _marker_search_mask(frame_mask, diagnostics, *, mask_cache=None):
     """Keep marker centers one typical marker width inside the frame."""
     margin = _marker_edge_margin(diagnostics)
     if margin is None:
         return None
-    distance = cv2.distanceTransform(
-        np.asarray(frame_mask, dtype=np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE
-    )
-    return distance > margin
+    key = (margin, frame_mask.tobytes()) if mask_cache is not None else None
+    if mask_cache is not None and key in mask_cache:
+        return mask_cache[key]
+    mask = np.asarray(frame_mask, dtype=np.uint8)
+    x, y, width, height = cv2.boundingRect(mask)
+    result = np.zeros(mask.shape, dtype=bool)
+    if width and height:
+        # A zero-pixel halo retains the nearest excluded pixel around the inset.
+        x0, y0 = max(x - 1, 0), max(y - 1, 0)
+        x1 = min(x + width + 1, mask.shape[1])
+        y1 = min(y + height + 1, mask.shape[0])
+        crop = mask[y0:y1, x0:x1]
+        # A disk erosion excludes exactly the pixels whose Euclidean distance
+        # to a zero pixel is at most the integer margin. OpenCV ignores pixels
+        # beyond the image for both operations. On 12 real 640x480 frames,
+        # erosion was faster through radius 12; at 15 it was slower.
+        if 0 <= margin <= 12:
+            result[y0:y1, x0:x1] = cv2.erode(crop, _marker_inset_kernel(margin)) != 0
+        else:
+            distance = cv2.distanceTransform(crop, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+            result[y0:y1, x0:x1] = distance > margin
+    if mask_cache is not None:
+        mask_cache[key] = result
+    return result
 
 
-def _matching_frame_mask(gray, threshold, seed, bounds):
+def _matching_frame_mask_full(gray, threshold, seed, bounds):
     """Return a closed dark-frame hole matching the seed, if one exists."""
     binary = cv2.threshold(gray, threshold, 255, cv2.THRESH_BINARY_INV)[1]
     closed = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
@@ -266,7 +449,52 @@ def _matching_frame_mask(gray, threshold, seed, bounds):
     return max(matches, key=lambda item: item[0])[1] if matches else None
 
 
-def _refine_inner_contour(gray, contour):
+def _matching_frame_mask(gray, threshold, seed, bounds):
+    """Find a matching frame inside the bounds allowed by its geometric test."""
+    x, y, w, h = bounds
+    dx, dy = max(8, 0.1 * w), max(8, 0.1 * h)
+    # Closing expands the dependency by two kernel radii; contours need one
+    # additional exterior pixel. At image edges, keep the original boundary.
+    halo = 2 * (5 // 2) + 1
+    x0 = max(0, math.floor(x - dx) - halo)
+    y0 = max(0, math.floor(y - dy) - halo)
+    x1 = min(gray.shape[1], math.ceil(x + w + dx) + halo)
+    y1 = min(gray.shape[0], math.ceil(y + h + dy) + halo)
+    binary = cv2.threshold(gray[y0:y1, x0:x1], threshold, 255, cv2.THRESH_BINARY_INV)[1]
+    closed = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    contours, hierarchy = cv2.findContours(
+        closed, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE, offset=(x0, y0))
+    if hierarchy is None:
+        return None
+    seed_area = int(seed.sum())
+    seed_crop = seed[y0:y1, x0:x1]
+    matches = []
+    for index, candidate in enumerate(contours):
+        if hierarchy[0, index, 3] < 0:
+            continue
+        area = cv2.contourArea(candidate)
+        if not 0.96 * seed_area <= area <= 1.35 * seed_area:
+            continue
+        cx, cy, cw, ch = cv2.boundingRect(candidate)
+        if (cx < x - dx or cy < y - dy
+                or cx + cw > x + w + dx or cy + ch > y + h + dy):
+            continue
+        mask = np.zeros(closed.shape, np.uint8)
+        cv2.drawContours(mask, [candidate], -1, 1, cv2.FILLED, offset=(-x0, -y0))
+        overlap = np.count_nonzero(seed_crop & mask)
+        if overlap >= 0.98 * seed_area:
+            matches.append((overlap / int(mask.sum()), mask))
+    if not matches:
+        return None
+    best = max(item[0] for item in matches)
+    if sum(score == best for score, _ in matches) > 1:
+        return _matching_frame_mask_full(gray, threshold, seed, bounds)
+    result = np.zeros(gray.shape, np.uint8)
+    result[y0:y1, x0:x1] = max(matches, key=lambda item: item[0])[1]
+    return result
+
+
+def _refine_inner_contour_full(gray, contour):
     """Trace the dark frame around a candidate without filling real concavities.
 
     The candidate may exclude dark paper connected to the frame in an Otsu
@@ -300,18 +528,81 @@ def _refine_inner_contour(gray, contour):
     return contour, mask.astype(bool)
 
 
-def find_inner_region(gray):
+def _padded_bounds(shape, rect, pad):
+    x, y, width, height = rect
+    return (max(0, x - pad), max(0, y - pad),
+            min(shape[1], x + width + pad), min(shape[0], y + height + pad))
+
+
+def _histogram_quantile(gray, include, quantile):
+    histogram = cv2.calcHist([gray], [0], include, [256], [0, 256]).reshape(-1)
+    cumulative = np.cumsum(histogram, dtype=np.int64)
+    count = int(cumulative[-1])
+    rank = (count - 1) * quantile
+    lower = math.floor(rank)
+    weight = rank - lower
+    a = int(np.searchsorted(cumulative, lower + 1))
+    b = int(np.searchsorted(cumulative, min(lower + 2, count)))
+    difference = b - a
+    # NumPy's percentile interpolation selects the closer endpoint to avoid
+    # rounding error; use the same operation order for identical thresholds.
+    if weight >= 0.5:
+        return float(b - difference * (1 - weight))
+    return float(a + difference * weight)
+
+
+def _refine_inner_contour(gray, contour):
+    """Refine the frame contour using exact local uint8 histograms."""
+    # calcHist uses float32 bins, which represent integer counts exactly up to 2**24.
+    if gray.dtype != np.uint8 or gray.size > 2**24:
+        return _refine_inner_contour_full(gray, contour)
+    bounds = cv2.boundingRect(contour)
+    x0, y0, x1, y1 = _padded_bounds(gray.shape, bounds, 3)
+    seed = np.zeros((y1-y0, x1-x0), np.uint8)
+    cv2.drawContours(seed, [contour], -1, 1, cv2.FILLED, offset=(-x0, -y0))
+    near = np.ones((7, 7), np.uint8)
+    far = np.ones((21, 21), np.uint8)
+    outside = ((cv2.dilate(seed, near) != 0) & (seed == 0)).astype(np.uint8)
+    inside = ((cv2.erode(seed, near) != 0) & (cv2.erode(seed, far) == 0)).astype(np.uint8)
+    if outside.any() and inside.any():
+        crop = gray[y0:y1, x0:x1]
+        frame_level = _histogram_quantile(crop, outside, 0.5)
+        paper_level = _histogram_quantile(crop, inside, 0.1)
+        if paper_level - frame_level >= 8:
+            full_seed = np.zeros(gray.shape, np.uint8)
+            full_seed[y0:y1, x0:x1] = seed
+            for fraction in (0.2, 0.3, 0.4, 0.5, 0.65, 0.8, 0.95):
+                threshold = frame_level + fraction * (paper_level - frame_level)
+                match = _matching_frame_mask(gray, threshold, full_seed, bounds)
+                if match is not None:
+                    mx, my, mw, mh = cv2.boundingRect(match)
+                    x0, y0, x1, y1 = _padded_bounds(gray.shape, (mx, my, mw, mh), 1)
+                    seed = match[y0:y1, x0:x1]
+                    break
+    seed = cv2.erode(seed, np.ones((3, 3), np.uint8))
+    contours, _ = cv2.findContours(seed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE,
+                                   offset=(x0, y0))
+    contour = max(contours, key=cv2.contourArea)
+    mask = np.zeros(gray.shape, np.uint8)
+    cv2.drawContours(mask, [contour], -1, 1, cv2.FILLED)
+    return contour, mask.astype(bool)
+
+
+def find_inner_region(gray, *, component_cache=None):
     """Find the framed paper interior and an inset marker search region.
 
     Thresholding and closing locate the frame only; marker localization uses
     the original grayscale image. A darker threshold recovers shaded paper
     while preserving the shape of a closed black frame.
     """
+    if component_cache is None:
+        component_cache = _ComponentAnalysis(gray)
     local = cv2.adaptiveThreshold(
         gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 51, 7
     )
     global_mask = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)[1]
     candidates = {}
+    mask_cache = {}
     for binary in (local, global_mask):
         closed = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
         contours, hierarchy = cv2.findContours(closed, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
@@ -327,15 +618,17 @@ def find_inner_region(gray):
             if cv2.contourArea(contours[parent]) > 8 * area:
                 continue
             if rect not in candidates:
-                _, _, diagnostics, _ = _analyze_components(gray, rect)
+                _, _, diagnostics, _ = _analyze_components(
+                    gray, rect, component_cache=component_cache)
                 refined_contour, mask = _refine_inner_contour(gray, contour)
-                marker_mask = _marker_search_mask(mask, diagnostics)
+                marker_mask = _marker_search_mask(mask, diagnostics, mask_cache=mask_cache)
                 if marker_mask is None:
                     continue
                 search_roi = cv2.boundingRect(marker_mask.astype(np.uint8))
                 if search_roi[2] < 3 or search_roi[3] < 3:
                     continue
-                centers, _, local_diagnostics = _detect_components(gray, search_roi)
+                centers, _, local_diagnostics = _detect_components(
+                    gray, search_roi, component_cache=component_cache)
                 centers, local_diagnostics = filter_centers_by_mask(
                     centers, local_diagnostics, marker_mask
                 )
@@ -353,14 +646,16 @@ def find_inner_region(gray):
     return InnerRegion(roi, contour, mask, marker_mask)
 
 
-def find_tracking_region(tracking_bgr):
+def find_tracking_region(tracking_bgr, *, frame_cache=None):
     """Find the framed region in luminance or the strongest color channel."""
-    gray = cv2.cvtColor(tracking_bgr, cv2.COLOR_BGR2GRAY)
+    frame_cache = _resolve_frame_cache(None, tracking_bgr, frame_cache)
+    gray = frame_cache.gray
     try:
-        return gray, find_inner_region(gray)
+        return gray, find_inner_region(gray, component_cache=frame_cache._components_for(gray))
     except RuntimeError:
-        strongest_channel = tracking_bgr.max(axis=2)
-        return strongest_channel, find_inner_region(strongest_channel)
+        strongest_channel = frame_cache.strongest_channel
+        return strongest_channel, find_inner_region(
+            strongest_channel, component_cache=frame_cache._components_for(strongest_channel))
 
 
 def find_inner_roi(gray):
@@ -368,13 +663,13 @@ def find_inner_roi(gray):
     return find_inner_region(gray).roi
 
 
-def marker_reference_sizes(frame_linear_rgb, marker_pixels, *, tracking_bgr=None):
+def marker_reference_sizes(frame_linear_rgb, marker_pixels, *, tracking_bgr=None, frame_cache=None):
     frame_linear_rgb = validate_linear_rgb(frame_linear_rgb)
-    if tracking_bgr is None:
-        tracking_bgr = linear_rgb_to_tracking_bgr8(frame_linear_rgb)
-    gray = cv2.cvtColor(tracking_bgr, cv2.COLOR_BGR2GRAY)
+    frame_cache = _resolve_frame_cache(frame_linear_rgb, tracking_bgr, frame_cache)
+    gray = frame_cache.gray
     h, w = gray.shape
-    centers, _, diagnostics, _ = _analyze_components(gray, (0, 0, w, h))
+    centers, _, diagnostics, _ = _analyze_components(
+        gray, (0, 0, w, h), component_cache=frame_cache._components_for(gray))
     result = np.full((len(marker_pixels), 2), 8., np.float64)
     for i, pixel in enumerate(marker_pixels):
         if len(centers) and np.isfinite(pixel).all():
@@ -384,46 +679,134 @@ def marker_reference_sizes(frame_linear_rgb, marker_pixels, *, tracking_bgr=None
     return result
 
 
+def project_marker_pixels(points_xyz, camera_matrix, dist_coeffs) -> np.ndarray:
+    """Project N x 3 camera-frame marker points (mm) to N x 2 distorted pixels.
+
+    Non-finite points and points with Z <= 0 map to NaN.
+    """
+    points = np.asarray(points_xyz, np.float64)
+    if points.ndim != 2 or points.shape[1] != 3:
+        raise ValueError('Marker 3D points must have shape (N, 3)')
+    projected = np.full((len(points), 2), np.nan, np.float64)
+    valid = np.isfinite(points).all(axis=1) & (points[:, 2] > 0)
+    if valid.any():
+        projected[valid] = cv2.projectPoints(
+            points[valid], np.zeros(3), np.zeros(3),
+            np.asarray(camera_matrix, np.float64),
+            np.asarray(dist_coeffs, np.float64),
+        )[0].reshape(-1, 2)
+    return projected
+
+
+def _match_unique_components(pixels, slot_indices, match_radii, centers, components):
+    """Match detected marker slots to unambiguous nearest cross components."""
+    matched = {}
+    if not len(slot_indices) or not len(centers):
+        return matched
+    finite = np.isfinite(pixels).all(axis=1)
+    costs = np.linalg.norm(pixels[:, None] - centers[None], axis=-1)
+    nearby = finite[:, None] & (costs <= match_radii[:, None])
+    nearest_slot = np.argmin(np.where(finite[:, None], costs, np.inf), axis=0)
+    for i in slot_indices:
+        candidates = np.flatnonzero(nearby[i])
+        if not len(candidates):
+            continue
+        best = candidates[int(np.argmin(costs[i, candidates]))]
+        # Accept unique in-radius matches, or sub-2px exact-center matches owned by slot i.
+        if nearest_slot[best] == i and (len(candidates) == 1 or costs[i, best] <= 2.0):
+            matched[int(i)] = components[best]
+    return matched
+
+
 def build_marker_image_mask(frame_linear_rgb, marker_pixels, marker_valid,
                             reference_marker_sizes, *, dilation_px=1,
-                            tracking_bgr=None):
+                            tracking_bgr=None, fallback_pixels=None, frame_cache=None):
+    """Build an H x W bool mask covering all printed PVC marker ink.
+
+    Valid detected markers match their exact cross component across grayscale
+    and strongest-channel detections within the tight reference-size radius.
+    Undetected or invalid markers use ``fallback_pixels`` (typically projected
+    from the fitted PVC surface) when provided and finite, falling back to a
+    tight reference-size disc so missing markers are masked without oversized
+    pitch-scaled holes.
+    """
     frame_linear_rgb = validate_linear_rgb(frame_linear_rgb)
-    if tracking_bgr is None:
-        tracking_bgr = linear_rgb_to_tracking_bgr8(frame_linear_rgb)
-    gray = cv2.cvtColor(tracking_bgr, cv2.COLOR_BGR2GRAY)
+    frame_cache = _resolve_frame_cache(frame_linear_rgb, tracking_bgr, frame_cache)
+    return build_marker_image_mask_from_cache(
+        frame_cache, marker_pixels, marker_valid, reference_marker_sizes,
+        dilation_px=dilation_px, fallback_pixels=fallback_pixels)
+
+
+def build_marker_image_mask_from_cache(frame_cache, marker_pixels, marker_valid,
+                                       reference_marker_sizes, *, dilation_px=1,
+                                       fallback_pixels=None):
+    """Mask marker ink using an existing cache for the current BGR frame."""
+    gray = frame_cache.gray
     h, w = gray.shape
     pixels = np.asarray(marker_pixels, np.float64)
     valid = np.asarray(marker_valid, bool)
     sizes = np.asarray(reference_marker_sizes, np.float64)
     if pixels.shape != (len(valid), 2) or sizes.shape != pixels.shape:
         raise ValueError('Marker slots and reference sizes must match')
-    finite = np.isfinite(pixels).all(1)
-    points = pixels[finite]
+    obs_finite = np.isfinite(pixels).all(1)
+    resolved = pixels.copy()
+    surface_fallback = np.zeros(len(valid), bool)
+    if fallback_pixels is not None:
+        fallback = np.asarray(fallback_pixels, np.float64)
+        if fallback.shape != pixels.shape:
+            raise ValueError('Fallback marker pixels must match marker_pixels shape')
+        fallback_finite = np.isfinite(fallback).all(1)
+        use_fallback = (~valid | ~obs_finite) & fallback_finite
+        resolved[use_fallback] = fallback[use_fallback]
+        surface_fallback = use_fallback
+    finite = np.isfinite(resolved).all(1)
+    points = resolved[finite]
     pitch = 0.
     if len(points) > 1:
         distances = np.linalg.norm(points[:, None]-points[None], axis=2)
         np.fill_diagonal(distances, np.inf)
         pitch = float(np.median(distances.min(1)))
-    centers, _, _, components = _analyze_components(gray, (0, 0, w, h))
-    radii = np.maximum(np.linalg.norm(sizes, axis=1)/2+2, np.ceil(.35*pitch))
-    costs = np.linalg.norm(pixels[:, None]-centers[None], axis=-1)
-    nearby = finite[:, None] & (costs <= radii[:, None])
+    size_radii = np.linalg.norm(sizes, axis=1)/2+2
+    # Keep component association tight to the cross size so foreshortened neighbors stay disjoint.
+    match_radii = size_radii
+    # Surface projections are sub-pixel accurate; unprojected tracker drift gets a bounded pad.
+    drift_radii = np.minimum(np.maximum(size_radii, np.ceil(.35*pitch)), size_radii+4)
+    circle_radii = np.where(valid | surface_fallback, size_radii, drift_radii)
+
+    valid_slots = np.flatnonzero(valid & obs_finite)
+    centers, _, _, components = _analyze_components(
+        gray, (0, 0, w, h), component_cache=frame_cache._components_for(gray))
+    matched = _match_unique_components(resolved, valid_slots, match_radii, centers, components)
+    remaining = [i for i in valid_slots if int(i) not in matched]
+    if remaining:
+        strongest = frame_cache.strongest_channel
+        max_centers, _, _, max_components = _analyze_components(
+            strongest, (0, 0, w, h), component_cache=frame_cache._components_for(strongest))
+        matched.update(_match_unique_components(resolved, remaining, match_radii, max_centers, max_components))
+
     mask = np.zeros((h, w), np.uint8)
     for i in np.flatnonzero(finite):
-        candidates = np.flatnonzero(nearby[i])
-        if valid[i] and len(candidates) == 1 and nearby[:, candidates[0]].sum() == 1:
-            component = components[candidates[0]]
+        component = matched.get(int(i))
+        if component is not None:
             mask[component[:, 1], component[:, 0]] = 1
         else:
-            cv2.circle(mask, tuple(np.rint(pixels[i]).astype(int)), int(np.ceil(radii[i])), 1, -1)
+            radius = int(np.ceil(circle_radii[i]))
+            cx, cy = np.rint(resolved[i])
+            if -radius <= cx < w + radius and -radius <= cy < h + radius:
+                cv2.circle(mask, (int(cx), int(cy)), radius, 1, -1)
     if dilation_px:
         mask = cv2.dilate(mask, np.ones((2*dilation_px+1, 2*dilation_px+1), np.uint8))
     return mask.astype(bool)
 
 
-def detect_cross_centers(gray, roi_rect):
+def detect_cross_centers(gray, roi_rect, *, frame_cache=None):
     """Return observed centres, binary ROI and component diagnostics."""
-    return _detect_components(gray, roi_rect)
+    component_cache = frame_cache._components_for(gray) if frame_cache is not None else None
+    centers, crop, diagnostics = _detect_components(gray, roi_rect, component_cache=component_cache)
+    if frame_cache is None:
+        return centers, crop, diagnostics
+    # Public callers can modify the result without corrupting subsequent cache hits.
+    return centers.copy(), crop.copy(), [item.copy() for item in diagnostics]
 
 
 def annotate_cross_candidates(frame, roi_rect, diagnostics, message=""):

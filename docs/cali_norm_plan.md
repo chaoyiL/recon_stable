@@ -14,7 +14,7 @@
 压球图片 → 黑框内部区域、marker 跟踪 → 当前整体曲面及曲率
                                          ↓
                                 拖动接触位置、滚轮调压入量
-                                         ↓ 排除接触区 marker
+                                         ↓ 复用全量 PVC marker 整体曲面
                                    最终整体曲面 Q_i
                                          ↓
                    同一规则 s,t 网格 → 原生参数 a,b → XYZ、UV
@@ -64,9 +64,9 @@
 
 每张独立照片都从同一参考图初始化 ID，绑定同一参考弧长图。跟踪当前图后，用参考系数作先验拟合当前整体曲面，缓存为 `geometry_stage=initial`。参考曲面不再直接充当当前图预览；旧 `preview_reference` 缓存在打开标注或生成样本时先从观测重新拟合。
 
-当前整体曲面提供曲率和初始球接触预览。按 `g` 时用生成的接触轮廓外扩 20 px 排除 marker，重新拟合后再按相同图像锚点与深度生成轮廓。重复至输入拟合的 marker 排除集合稳定，最多 6 次；不收敛则拒绝。每次都使用同一参考先验，最终颜色、球心、轮廓和标签来自同一最终曲面。
+当前整体曲面提供曲率和球接触预览。由于 marker 印在硬 PVC 底层，硅胶局部压入时全部有效 marker 保持在整体等距曲面上；按 `g` 或进入最终确认时直接沿用该全量有效 PVC marker 曲面，按图像锚点与深度求解最终轮廓、球心与法向标签，确保训练与推理的整体拟合一致。
 
-排除接触点只改变拟合输入，不删除跟踪位置；颜色屏蔽仍需要这些位置。重复标注复用跟踪缓存，不推进光流。只有 `final` 几何可供训练。
+重复标注复用跟踪缓存，跟踪位置继续用于光度屏蔽；只有标记为 `final` 的几何记录用于训练。
 
 ## 2. 从整体曲面建立可复用的 s,t 坐标
 
@@ -201,7 +201,7 @@ source_valid = surface_mask & ~marker_image_mask & unsaturated
 
 ### 4.2 标注、mask 与旧数据
 
-标注使用 `shape=sphere_contact`、`indentation_depth_mm` 和求解得到的 `contour_px`，位置与深度是重算输入，保存轮廓用于回放。标签覆盖最终接触轮廓的内部。整体拟合用外扩 20 px 的轮廓排除 marker。背景统计和光场训练采样按 `normal_calibration.background_contact_exclusion_margin_px` 外扩，当前为 40 px。
+标注使用 `shape=sphere_contact`、`indentation_depth_mm` 和求解得到的 `contour_px`，位置与深度是重算输入，保存轮廓用于回放。标签覆盖最终接触轮廓的内部。整体拟合保留全部有效 PVC 膜 marker（由 `SurfaceModel` 异常点剔除处理偶发误检），与推理链路保持一致。背景统计和光场训练采样按 `normal_calibration.background_contact_exclusion_margin_px` 外扩，当前为 40 px。
 
 旧圆、椭圆及多边形 YAML 仍能读取。打开旧接触标注时保留中心，用其三维边界尺度估计初始深度，再由新模型生成轮廓并要求人工确认；不会继续走旧的自由球心拟合。已有新格式 accepted/skip 默认复用，`--edit` 可重开。文件格式见第 10.3 节。
 
@@ -308,7 +308,7 @@ sample_valid =
 
 ## 7. 推理端复用同一约定
 
-`recon-local` 同步调整，否则训练与使用时的色差含义会不同：
+局部推理端同步调整，否则训练与使用时的色差含义会不同：
 
 - 原图输入也必须各自采样后相减；允许直接读取已在曲面域计算的颜色或残差，但须匹配坐标图、局部基和颜色域声明。
 - 先读取 LUT 的元数据，再校验输入的 `coordinate_kind / coordinate_chart_id / frame_convention`。
@@ -413,21 +413,21 @@ def sample_mask_to_surface(image_mask, uv): ...
 # markers.py
 def find_inner_region(gray) -> InnerRegion: ...
 def find_inner_roi(gray): ...  # 保留矩形返回值
+def project_marker_pixels(points_xyz, camera_matrix, dist_coeffs): ...
 def build_marker_image_mask(frame_linear_rgb, marker_pixels, marker_valid,
-                            reference_marker_sizes, *, dilation_px=1): ...
+                            reference_marker_sizes, *, dilation_px=1,
+                            tracking_bgr=None, fallback_pixels=None): ...
 
 # Session
 def process(self, frame, *, fit=True) -> dict: ...
-def fit_observations(self, tracking, *, exclusion_mask=None,
-                     prior_coefficients=None) -> dict: ...
+def fit_observations(self, tracking, *, prior_coefficients=None) -> dict: ...
 
 # Provider
 def bind_coordinate_chart(self, chart): ...
 def reset(self, *, clear_coordinate_chart=False): ...
 def track_frame(self, frame_linear_rgb) -> dict: ...
 def sample_coefficients(self, coefficients, specs, surface_mask=None): ...
-def fit_tracked_frame(self, specs, surface_mask, fit_exclusion_mask,
-                      prior_coefficients=None): ...
+def fit_tracked_frame(self, specs, surface_mask=None, prior_coefficients=None): ...
 ```
 
 `InnerRegion` 固定包含 `roi / contour / mask`，其中 roi 为 marker 搜索框，mask 为原图大小 bool。session 输出中保留该对象，provider 向下传递其 mask；不依赖调用者重新检测同一帧。
@@ -668,9 +668,9 @@ image_root 相对 YAML 所在目录解析。region 的 image_size 与实际图�
 | 弧长逆解 | Newton 最多 16 次、回溯 8 次、残差 ≤1e-8；只允许 ≤1e-12 的舍入越界回到边界 |
 | UV 三角形初值 | 四边形沿左上—右下对角线拆分；重心权重容差 -1e-6，面积绝对值 <1e-8 px² 跳过 |
 | 曲面逆投影 | least_squares 最多 50 次评估，ftol/xtol/gtol=1e-10；原生归一化参数按 1e-4 去重；同变量差分步长 1e-5，边界单边差分 |
-| marker 光度屏蔽 | 搜索半径至少为参考 bbox 半对角线+2 px，并取不小于 ceil(0.35×中位 marker 间距)；中心匹配唯一组件，否则用该保守半径圆盘；结果外扩 1 px（3×3 核） |
+| marker 光度屏蔽 | 有效标记按参考 bbox 半对角线+2 px 在灰度与最强通道匹配精确十字组件；失检或异常标记按拟合 PVC 曲面重投影位置以紧凑参考尺寸半径圆盘屏蔽（纯跟踪回退时额外偏移封顶为 +4 px）；结果外扩 1 px（3×3 核） |
 | 球面判别式 | 小于 -1e-9 mm² 无效；仅将此容差内的小负值归零 |
-| 接触区域 | 128 方向闭合交线，球标签取轮廓内部。拟合排除 marker 外扩 20 px、最多 6 次迭代。背景排除读取 `normal_calibration.background_contact_exclusion_margin_px`，当前为 40 px |
+| 接触区域 | 128 方向闭合交线，球标签取轮廓内部。整体拟合复用全量有效 PVC marker（由 `SurfaceModel` 异常点剔除兜底）。背景排除读取 `normal_calibration.background_contact_exclusion_margin_px`，当前为 40 px |
 
 按依赖顺序实施：
 
@@ -682,6 +682,6 @@ image_root 相对 YAML 所在目录解析。region 的 image_size 与实际图�
 | 4 | 通用区域编辑器和接触适配 | 可保存、续标、跳过、重算；accepted 标注可无界面复用 |
 | 5 | 曲面逆投影、球心和法向标签 | 可复用几何模块；同 UV 的颜色与法向成对 |
 | 6 | 样本、CLI、LUT 验证与发布 | 分阶段重跑；整图隔离；失败不覆盖最终 LUT |
-| 7 | recon-local 适配、四组验收、文档同步 | 推理与训练定义一致；marker 孔洞可推断；更新 docs/structure.md |
+| 7 | 局部推理适配、四组验收、文档同步 | 推理与训练定义一致；marker 孔洞可推断；更新 docs/structure.md |
 
 实施前需要填入的外部信息只有：本次图片和底色路径、真实球半径、球心所在法向侧，以及零边界位移模型是否适用。本文不依赖旧数据目录是否仍存在。

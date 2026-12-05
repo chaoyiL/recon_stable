@@ -19,8 +19,9 @@ from utils.reconstruction_interface import (
     OverallReconstructionProvider,
     load_material_coordinate_specs,
 )
-from utils.surface_curvature import compute_surface_curvature
+from utils.surface_curvature import SurfaceCurvature
 from reconstruction.surface_reconstruction.run_reconstruction import SurfaceReconstructionProvider
+from reconstruction.surface_reconstruction.surface import single_image_fitting
 
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[1] / "config.yaml"
@@ -126,9 +127,20 @@ def save_material_coordinates(
         "template_xy_mm": np.asarray(provider.session.xy, np.float64),
     }
     if curvature_smoothing_half_width_mm is not None:
-        curvature = compute_surface_curvature(
-            observation.xyz, observation.valid_mask, observation.coordinates, provider.session.xy,
-            smoothing_half_width_mm=curvature_smoothing_half_width_mm)
+        import jax
+
+        from utils.jax_device import enable_x64, require_gpu_device
+        from utils.jax_optical_reconstruction import surface_curvature_jax
+
+        template = provider.session.xy
+        bounds = (template.min(axis=0), template.max(axis=0))
+        device = require_gpu_device()
+        with enable_x64(), jax.default_matmul_precision('highest'):
+            inputs = jax.device_put((observation.xyz.astype(np.float64), observation.valid_mask,
+                                     observation.coordinates, bounds), device)
+            curvature_values, support = jax.device_get(surface_curvature_jax(
+                *inputs, half_width_mm=curvature_smoothing_half_width_mm))
+        curvature = SurfaceCurvature(curvature_values, support, curvature_smoothing_half_width_mm)
         values.update(curvature.npz_fields(), contact_offset_mm=np.asarray(provider.contact_offset_mm))
     if observation.st is not None:
         from utils.surface_coordinates import save_arclength_chart, FRAME_CONVENTION
@@ -165,8 +177,10 @@ def save_material_coordinates(
             frame_linear_rgb, tracking["pixels"], tracking_bgr=tracking_bgr)
         values["reference_marker_sizes"] = sizes
         values["marker_image_mask"] = build_marker_image_mask(
-            frame_linear_rgb, tracking["pixels"], tracking["valid"], sizes,
-            tracking_bgr=tracking_bgr)
+            frame_linear_rgb, tracking["pixels"],
+            frame_result.get("marker_fit_valid", tracking["valid"]), sizes,
+            tracking_bgr=tracking_bgr,
+            fallback_pixels=frame_result.get("projected_marker_pixels"))
         info = frame_result["info"]
         values.update(
             marker_pixels=np.asarray(tracking["pixels"], np.float32),
@@ -205,6 +219,7 @@ def save_material_coordinates(
     return output
 
 
+@single_image_fitting()
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="黑框有效域和十字标记双三次整体曲面重建"

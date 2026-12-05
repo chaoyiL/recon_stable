@@ -9,7 +9,7 @@
 ```text
 底色图 → 黑框内部轮廓/marker → 参考 marker 曲面 → 法向等距偏移 → 冻结接触面参考弧长图
                                                ↓
-压球图 → 从参考图恢复 ID → 整体拟合及曲率 → 位置/深度标注 → 排除接触 marker 后拟合
+压球图 → 从参考图恢复 ID → 全量有效 PVC marker 整体拟合及曲率 → 位置/深度标注 → 最终接触几何
                                                ↓
                               marker 曲面法向等距偏移 → 当前接触面
                                                ↓
@@ -45,15 +45,15 @@
 
 候选轮廓可能因深色胶皮与黑框连通而内陷。检测器从候选边缘估计黑框与胶皮的灰度，在更低阈值下寻找位置及覆盖相符的闭合内框，再向内收一像素以排除轮廓中的黑框像素；保留实际凹形边界，不用矩形或凸包补齐。
 
-`SurfaceReconstructionSession.process(frame, fit=False)` 只推进跟踪，不拟合、不累计拟合失败。`fit_observations` 读取已有观测，按接触排除区修改 `marker_fit_valid`，保留跟踪位置供光度屏蔽。每张独立照片重新从同一底色图初始化；重复调整标注使用同一缓存。
+`SurfaceReconstructionSession.process(frame, fit=False)` 只推进跟踪，仅输出跟踪观测。`fit_observations` 读取已有观测并用全量有效 PVC marker 拟合（偶发误检由 `SurfaceModel` 自带异常点剔除处理），保留跟踪位置供光度屏蔽。每张独立照片重新从同一底色图初始化；重复调整标注复用同一缓存。
 
 `SurfaceReconstructionProvider` 提供：
 
 | 方法 | 用途 |
 |---|---|
 | `reconstruct` | 普通整体重建，默认使用当帧黑框 mask |
-| `track_frame` | 缓存观测，不做曲面拟合 |
-| `fit_tracked_frame` | 对缓存观测排除接触区后拟合并生成三套网格 |
+| `track_frame` | 缓存观测，仅执行跟踪 |
+| `fit_tracked_frame` | 使用全量有效缓存观测拟合并生成三套网格 |
 | `sample_coefficients` | 评估已有系数，供参考预览和缓存回放 |
 | `bind_coordinate_chart` | 绑定已建立的参考弧长图 |
 | `reset(clear_coordinate_chart=False)` | 重置跟踪，默认保留材料坐标身份 |
@@ -113,9 +113,11 @@ uv run calibrate-norm --input external_samples.npz --output external_lut.npz
 
 外部样本须包含 `color_residual_samples(N×3)`、`slope_samples(N×2)` 和与配置一致的 `contact_offset_mm`；输出标记为 `unvalidated_external_samples`。缺少接触面或坐标声明的旧 LUT 不能直接用于 `reference_arclength` 输入。
 
+图片标定在有效材料网格上直接计算观测减参考的原始有符号线性 RGB 色差，从接触区提取训练样本，同时用于背景质量验收。帧缓存、样本与 LUT 统一记录 `rgb_residual_alignment=none`；已有几何可直接重跑 `samples` 和 `fit`。外部扁平样本同样按原始色差拟合。
+
 ### 标注操作
 
-三个面板显示原图与 marker 屏蔽、投影回原图的曲面色差、整体曲面主曲率或球面法向。初始色差使用当前压球图实际整体重建的 UV（`Initial UV colors`）；按 `g` 后使用排除接触 marker 后的最终 UV。右图初始显示 `max(|k1|,|k2|)`（mm⁻¹），球面标签通过后显示 RGB 编码的相机 XYZ 法向。
+三个面板显示原图与 marker 屏蔽、投影回原图的曲面色差、整体曲面主曲率或球面法向。初始预览与按 `g` 最终确认共用当前压球图的全量有效 PVC marker 整体重建 UV。右图初始显示 `max(|k1|,|k2|)`（mm⁻¹），球面标签通过后显示 RGB 编码的相机 XYZ 法向。
 
 在中间色差图拖动绿色轮廓，移动压入轴与整体曲面的交点；滚轮每格改变 `0.01R` mm 的压入量。每次编辑实时计算球与重建曲面的交线并含畸变投影，轮廓可非圆。球心为 `C=A+sigma*(R-d)*n0`，其中 A 是选点的曲面逆投影、n0 为曲面单位法向、sigma 为配置侧别。最大压入量是球半径 R，允许 `d=R`；编辑下限 `1e-4R` 避免零面积接触。面板显示当前/最大压入量，橙线显示能完整投影时的最大深度轮廓。模型沿用零边界位移假设，平面情形退化为半径 `sqrt(2Rd-d²)` 的空间圆。
 
@@ -134,7 +136,7 @@ uv run calibrate-norm --input external_samples.npz --output external_lut.npz
 
 标注 YAML v2 新增 `shape=sphere_contact`、`indentation_depth_mm`，`center_px` 为整体曲面上的压入锚点投影，`contour_px` 为计算轮廓。旧圆/椭圆/多边形仍能读，打开时保留中心并估计初始深度，须在新流程重新确认。新格式 accepted 默认复用，`--edit` 可重开。图片 key 为相对 `image_root` 的完整路径。
 
-最终重算保持原图锚点和深度不变，重复“生成轮廓 → 外扩 20 px 排除 marker → 拟合 → 更新轮廓”，直到输入拟合的 marker 排除集合稳定，最多 6 次；不收敛拒绝。颜色、球心、轮廓与标签来自同一最终曲面。`REJECTED` 诊断预览只供检查，不能导出训练样本。修改后从 samples、fit 重跑；相机、模板或参考坐标图变化后重跑 prepare。
+最终重算保持原图锚点和深度不变，直接基于全量有效 PVC marker 整体曲面（硬 PVC 底层只随整体等距弯曲）求取球—曲面交线、球心、轮廓与法向标签，使颜色与标签来自同一最终曲面。`REJECTED` 诊断预览仅用于检查，训练样本只从通过验收的记录导出。修改标注后从 samples、fit 重跑；相机、模板或参考坐标图变化后重跑 prepare。
 
 回调将最终轮廓同步给编辑器，再确认其与最终曲面一致；最终拟合正常引起的轮廓变化不会要求第二次按键。中心、深度等输入变化，或刷新后仍不一致时，结果仍视为过期。
 
@@ -165,8 +167,9 @@ uv run calibrate-norm --input external_samples.npz --output external_lut.npz
 
 采集、标注及原图预览均直接显示线性值，不做 sRGB 正向编码、色调映射或亮度归一化。
 OpenCV/Qt 的 8 位画布仅做 `round(linear_rgb * 255)` 和 RGB/BGR 换序，叠加文字不写入主数据。
-`capture` 按 `p` 保存线性 NPZ，按 `v/s` 开始/停止逐帧 NPZ 录像，帧顺序和时间保存在
-录像目录的 `manifest.json`。不再使用 `l` 切换显示曲线，也不生成检查 PNG。
+`uv run capture` 按 `p` 保存线性 NPZ，按 `v` 开始录像、`s` 停止。录像默认以最多
+10 FPS 保存到 `assets/cali_norm_videos`，预览左上角显示已写入的帧数。每次录像生成一个
+带时间戳的目录，包含逐帧线性 RGB NPZ 和记录每帧相对采集时间的 `manifest.json`。
 
 marker 检测和光流保留原来的 8 位灰度强度：仅在检测边界从线性图恢复 BT.709 编码值。
 这条适配不参与显示和色差计算，避免为了改变存储格式重新调整检测阈值。
@@ -207,16 +210,16 @@ uv run calibrate-norm --config config.yaml --stage fit
 | 采集格式 | 当前 YAML 指定 YUYV，共享初始化设置并回读 FOURCC；相机没有 RAW/线性 RGB，YUYV 仍有色度抽样 |
 | 曝光/白平衡 | 当前手动曝光 20、自动白平衡关闭、色温 6500 K，与 YAML 一致；独立 `surface_reconstruction/run_reconstruction.py` 实时入口仍绕过共享初始化，未锁定这些控制项 |
 | ISP 控制 | 当前背光补偿由 YAML 固定为 0，共享初始化设置并回读。gamma=100、gain=0、contrast=32、saturation=64、sharpness=2 为本次实测值，未由配置固定；gamma=100 不代表输出物理线性 |
-| 几何内参 | `assets/camera_calibration.yaml` 与重建所读 `data/camera_params.npz` 的矩阵和畸变系数一致；重新标定时两个文件仍需同步 |
+| 几何内参 | `uv run calibrate-camera` 使用 7×5 带 5 个大定位圆、25 mm 间距标定板与独立的 `calibration.exposure`（默认 `auto`，窗口内可用 `A` 与 `+/-` 实时调光）采集 20 张（15 张标定 + 5 张独立验证），标定完成后同步原子覆盖 `assets/camera_calibration.yaml` 与 `reconstruction/surface_reconstruction/data/camera_params.npz` |
 | 保存格式 | 新采集图片和录像帧均保存 float32 线性 RGB NPZ；旧编码图片仅在加载入口解码 |
 
-两张原图各自建立 `surface_mask & ~marker_image_mask & unsaturated`。marker mask 复用检测的组件形状；失检或匹配不唯一时使用参考尺寸与跟踪位置保守屏蔽。额外膨胀宽度为 1 px（3×3 核），标定与 `reconstruction/get_surface.py` 共用此默认值。线性 RGB 任一通道达到 1 即排除，对应原始 BGR8 的 255。
+两张原图各自建立 `surface_mask & ~marker_image_mask & unsaturated`。marker mask 对有效检测标记在灰度图与最强通道（`max(BGR)`）中按参考尺寸半径匹配精确十字连通域；对失检（`NaN`）或被整体拟合剔除的异常标记，通过拟合后的 PVC 曲面重投影位置（`fallback_pixels`）配合紧凑的参考尺寸半径圆盘屏蔽，消除黑十字漏入色差并避免按 `0.35×pitch` 过度挖洞。额外膨胀宽度为 1 px（3×3 核），标定与 `reconstruction/get_surface.py` 共用此默认值。线性 RGB 任一通道达到 1 即排除，对应原始 BGR8 的 255。
 
 标定加载几何缓存时，从缓存原图重新检测黑框，并用现有 XYZ/UV 和参考坐标图重建三套网格的有效 mask，恢复旧分割误删的深色胶皮。marker 光度屏蔽也从缓存原图、位置及参考尺寸重建。该过程不重新拟合曲面、建立坐标图或改写缓存文件，直接作用于 annotate 和 samples。重跑 samples、fit 才会更新训练样本和 LUT；已导出的普通整体重建或 recon 输入 NPZ 仍需重新导出才能采用新 mask。
 
 直接对入口提供的线性 RGB 分别按各自 UV 做严格四邻域双线性采样，最后计算 `observed-reference`。标注重算和样本生成不重复解码整图。保留三通道正负号，不给 marker 补色。几何 mask 保留 marker 材料位置，光度 mask 表示两侧颜色都有效。
 
-中心通过 UV 三角形给出参数初值后唯一逆投影。球—曲面交线使用 128 个参数方向采样、向量化变号搜索及二分求根；截断、多次交叉或退化投影拒绝。有限采样仅支持可辨认的单个星形接触区。球标签覆盖最终接触轮廓的内部。整体拟合外扩 20 px 排除 marker，背景统计和光场训练采样按 `normal_calibration.background_contact_exclusion_margin_px` 外扩，当前为 40 px。
+中心通过 UV 三角形给出参数初值后唯一逆投影。球—曲面交线使用 128 个参数方向采样、向量化变号搜索及二分求根；截断、多次交叉或退化投影拒绝。有限采样仅支持可辨认的单个星形接触区。球标签覆盖最终接触轮廓的内部。整体拟合保留全部有效 PVC 膜 marker（由 `SurfaceModel` 自带鲁棒异常点剔除处理偶发误检）。法向标定的背景检查按 `normal_calibration.background_contact_exclusion_margin_px` 外扩接触轮廓，当前为 40 px。
 
 球心由真实半径、位置和法向压入量直接构造。先在中心射线选择唯一球冠分支，再将 minus/plus 分支锁定整张图片。每个颜色点沿同一个当前 UV 的射线求真实球面交点，法向转换成共用局部基的坡度。
 
@@ -224,9 +227,21 @@ uv run calibrate-norm --config config.yaml --stage fit
 
 整图验证按图片 key 排序后用种子 42 打乱，默认留出 20%，至少一张验证图、一张训练图。颜色范围、节点和缺节点补全仅使用训练组。验证直接调用原始 LUT 插值，不应用推理的零色差保护或无接触覆盖。默认要求每张验证图角度 RMS ≤5°、原始色差超训练范围比例 ≤0.05。
 
-`normal_calibration.method` 同时选择拟合和重建读取方法。`table` 保留原离散建表；`mlp3` 输入线性色差；`mlp5` 输入色差和冻结 st；`mlp6` 输入色差和同局部切基的曲率张量三个分量；`mlp8` 同时输入色差、st 和曲率。MLP 为三个 32 节点 tanh 隐藏层和线性 p/q 输出，训练组内按图片早停，外层验证图不参与训练。细节见 [MLP 调研与实现](mlp_lut_research.md)。
+`normal_calibration.method` 同时选择拟合和重建读取方法。`table` 保留原离散建表；`mlp3` 输入线性色差；`mlp5` 输入色差和冻结 st；`mlp6` 输入色差和同局部切基的曲率张量三个分量；`mlp8` 同时输入色差、st 和曲率。MLP 为三个 32 节点 tanh 隐藏层和线性 p/q 输出，训练组内按图片早停，外层验证图独立评估。
 
-每次 fit 在 `lut/<方法>/<版本>/` 保存训练模型与验证 JSON；逐图角度、颜色越界及模型支持覆盖全部通过后，才用全部 accepted 样本重训并更新该方法的 `current.json`。冻结网格与坐标图保存在同一版本；网格按 reference 的 observation 形状重新生成，不沿用旧网格。失败候选和配套网格仍保留，默认重建继续使用此前通过的版本。
+配对 MLP8 训练和整图留出验证统一使用 `normal_calibration.contact_core_radius_fraction`（默认 `0.65`），按中心切平面投影距离与几何参考半径之比 `u = r_perp / a_geom ≤ α` 截取刚性贴合核心区。训练按 `normal_calibration.background_zero_slope_ratio`（默认 `0.25`，约占总样本的 20%）从每帧排除区外采入零斜率背景样本。留出验证以核心区 `u ≤ α` 统计法向角误差并执行逐图通过门槛，同时报告背景假斜率（`background_false_slope`）。
+
+`optical_anno` 复核卡、`probe` 预览、`optical_anno_precise` 审核预览和接触核心样本诊断读取同一个比例。`optical_anno_precise` 按 `normal_calibration` 中的分段深度策略解耦背景与 LUT 训练数据：通过光场审核的空悬帧（全有效胶面）和超深压入帧（`lut_max_indentation_depth_mm < depth < background_max_indentation_depth_mm`，默认 `4.5–6.0 mm`）仅用于背景光场拟合，`0 < depth ≤ 4.5 mm` 接触帧同时用于背景和 LUT 训练（LUT 监督区按 `contact_core_radius_fraction` 取 Hertz 刚性贴紧核心 `u ≤ α`，8.2 mm 下为 `0.65`），`depth ≥ 6.0 mm` 的 `beyond_surface` 帧同时排除；当压入深度超过 `deep_contact_depth_mm`（默认 `3.0 mm`）时背景保护圈放宽至 `deep_background_contact_exclusion_margin_px`（默认 `60 px`）。独立法向评估 `experiments/normal_validation/run.py` 与 `optical_anno_precise` 独立验证统一按刚性贴合核心区（`||xyz - c_gt|| < R` 且 `u ≤ α`）评测法向角 RMS 及固定真值球心径向 RMSE。细节见 [MLP 调研与实现](mlp_lut_research.md)。
+
+`optical-train` 的背景拟合、整帧留出和 24 帧实测背景实验共用球体投影保护区。将整球轮廓投影并填充到原图，按像素到该区域的最短欧氏距离排除 `d ≤ 40 px` 的点，阈值读取 `normal_calibration.background_contact_exclusion_margin_px`。训练和留出使用标注几何给出的球心及半径，实测实验使用测量球心及 3 mm 半径。球体投影包住几何接触区，适合作为背景采样的保守边界。
+
+背景和法向实测评估默认读取 `assets/camera_measurement_transform.json`，用 `T_measurement_to_camera` 将 WinRDS 测量球心转换到相机坐标系，长度单位为 mm。其他测量批次可通过 `--transform` 指定对应的手眼标定文件。
+
+背景真值取当帧实拍的线性 RGB，四个双线性邻点均须位于黑框内并避开球体投影保护区、marker 和饱和像素。`normal_calibration.checks.background_right_edge_defect` 在 640×480 原图的 `y = [201, 246)` 内沿逐帧黑框右缘内缩 18 px，供背景 RGB 误差和背景假斜率验证共用。`validation.json` 和 `training.json` 记录选区、总体与逐帧误差及卷边剔除点数。
+
+每次 fit 在 `lut/<方法>/<版本>/` 保存训练模型与验证 JSON；逐图角度、颜色越界及有效预测比例全部通过后，才用全部 accepted 样本重训并更新该方法的 `current.json`。冻结网格与坐标图保存在同一版本；网格按 reference 的 observation 形状重新生成，不沿用旧网格。失败候选和配套网格仍保留，默认重建继续使用此前通过的版本。
+
+MLP 模型按光度、特征有效性及材料域 `[0, 1]` 选择可用坡度，超出训练 RGB 包围盒的点直接使用连续网络平滑外推；训练 RGB 极值保留在模型中供验证报告统计越界比例。
 
 发布前检查 reference 与 LUT 的坐标编号、参考图和坐标约定一致，并先完整写好两个临时文件，再分别替换最终 LUT 和采样网格。验证、reference 检查或临时文件写入失败时保留已发布的两个文件。旧两数组外部样本没有 reference 几何，只生成标记为未验证的 LUT，不更新采样网格。
 
@@ -364,14 +379,11 @@ lut/
 
 ## 6. 局部推理
 
-`recon-local` 先读取 LUT 元数据，再检查输入的坐标身份、基约定和颜色域。可以直接使用 `frames/*.npz` 中的最终几何与曲面色差：
-
-```bash
-uv run recon-local --input assets/normal_calibration/frames/000000.npz \
-  --output local.npz
-```
+局部推理先读取 LUT 元数据，再检查输入的坐标身份、基约定和颜色域。输入包可以直接使用 `frames/*.npz` 中的最终几何与曲面色差。
 
 自备 NPZ 可传 `color_residual_grid`，或 `observed_color_grid / reference_color_grid`，并提供 `photometric_valid_mask`。原图模式必须提供各自的 `uv / reference_uv`、相同材料身份的 `st / reference_st` 和 `material_coordinates / reference_material_coordinates`，以及两侧 surface/marker mask（或显式 source_valid_mask）。原图各自采样后再相减。新坐标路径拒绝全图预先相减的 `residual_linear_rgb`。
+
+所有 LUT 统一采用原始有符号色差约定（`rgb_residual_alignment=none`）；加载时拒绝旧的 `per_frame_channel_median_v1` 产物。
 
 局部位移的基准是输入包的 `xyz`。普通 `reconstruction/get_surface.py` 流程中，它来自当前形变帧的 marker 整体拟合。求解使用该曲面的法向和曲率，输出为 `xyz_out = xyz + displacement * normal`；位移单位为 mm。参考图的整体重建用于冻结材料坐标和配对参考颜色，此处不通过参考 XYZ 相减来计算位移。因此，若当前整体拟合已吸收一部分按压形变，局部位移表示对该拟合曲面的修正，不能直接当作相对未按压曲面的总位移。
 
@@ -384,11 +396,7 @@ uv run recon-local --input assets/normal_calibration/frames/000000.npz \
 取两侧响应的较大值 `A`，将 LUT 的两个坡度一起乘以 `A`，保留坡度方向。
 这样混合正负 RGB 中的有效变化不会被另一侧较大的原始幅值掩盖。
 
-当前正方向阈值为 `0.08 / 0.15`，负方向阈值为 `0.03 / 0.08`：
-负色差从 `0` 到 `-0.03` 位于归零区，从 `-0.03` 到 `-0.08` 平滑恢复，
-达到 `-0.08` 及更负时使用完整坡度。整个 RGB 的两侧都在归零区内才按无接触先验处理，
-有效颜色点的坡度归零、置信度设为 `1`；过渡区及完整响应区保留 LUT 置信度。
-marker、饱和或其他光度无效点保持置信度 `0`。
+当前配置将四个半径均设为 `0.0`（关闭整层零色差保护），推理直接使用连续零锚定 MLP8 输出的完整坡度以保证球冠几何精度；如需为旧版离散 LUT 或高噪场景重新启用，可将正/负方向的 `inner_radius / outer_radius` 设为正值（零色差先验在两侧均落入归零区时置坡度为 `0`、置信度为 `1`，marker、饱和或其他光度无效点保持置信度 `0`）。
 
 局部重建的颜色方程等权参与最小二乘，仅按几何与光度 mask 决定是否入解，不按置信度筛选，也不乘置信度或面积权重。置信度仅保存到 NPZ 作诊断，不参与求解或预览绘制；改变置信度不会改变位移。孔洞仍按物理距离建立连续性方程，显式可信无接触点的软零位移约束保留 `sqrt(lambda)` 系数；两者均不使用置信度。
 
@@ -396,15 +404,11 @@ marker、饱和或其他光度无效点保持置信度 `0`。
 只要仍有方向启用保护，零色差仍按零坡度先验处理。
 调整阈值只需重新运行重建，无需重新标定；不会直接把这些点的位移截成零。
 原始 LUT 方差保留为独立诊断量，置信度 `1` 表示施加了零坡度先验。
-LUT 构建时的零色差锚点，以及显式 `trusted_no_contact_mask` 对坡度和位移的约束，是独立机制。
+LUT 构建时的零色差锚点、单参数筛选泊松阻尼与显式 `trusted_no_contact_mask` 软锚定是独立机制。GPU 局部求解器按 `local_reconstruction.screened_poisson_lambda_per_mm2`（当前默认 `0.005` mm⁻²，对应 Winkler 弹性基底衰减长度 $L = 1/\sqrt{\lambda} \approx 14.1\text{ mm}$）在全体内部未知量上施加弱筛选泊松项 $\sqrt{\lambda}\, d = 0$，抑制远场长波低频漂移；当输入包显式提供 `trusted_no_contact_mask`（如实时启动帧基线）且 `no_contact_constraints.enabled` 为 `true` 时，叠加权重 `displacement_zero_lambda_per_mm2`（默认 `0.25` mm⁻²）的远场软零位移锚定，与筛选泊松项合并为每像素单条对角行。单图压入分析的球冠深度扫描（`indentation_analysis.depth_scan`）采用连续 6 步 3D 球心稳定性门控（`center_drift_tol_mm: 0.025`），兜底优先选择最小球心漂移窗口。 轨迹视频使用 `experiments/indentation_analysis/tracking.py` 跟踪球冠选区并拟合球心。独立验证录像按相同的点云追踪方法定位，在拟合球心和基准曲面共同确定的 Hertz 核心内评估形状，并单列标注核心的对照。`experiments/video_evaluation.py` 根据 `video_evaluation` 配置完成测量时间配对与延迟扫描。
 
 未知位移覆盖固定环内侧的几何内部；颜色方程只覆盖光度有效点。真正几何外边界及紧邻内层固定为零位移，使外沿向内的单侧差分坡度为零，固定环输出零局部坡度，`boundary_mask` 标识固定点。marker 孔洞通过几何四邻域加权连续性连接，不作为固定边界；内部缺失区输出法向从重建 XYZ 推断，另存 `inferred_mask`，光度 confidence 仍为零。没有有效内部颜色方程时拒绝求解。
 
-已有重建结果可直接显示，不需要重新加载输入包、配置或 LUT：
-
-```bash
-uv run local-recon --view assets/reconstruction/pc/000000_local_result.npz
-```
+重建保存时加 `--show` 或 `--preview-output` 会直接显示同一结果，不需要重新加载输入包、配置或 LUT。
 
 窗口仅显示两张图：相机坐标系中的三维曲面、局部法向位移图，不绘制置信度图。三维曲面按局部位移着色，XYZ 与位移单位均为 mm；正位移沿整体基准法向。三维坐标轴保持相同物理尺度，可用鼠标拖动旋转。二维图的行列是材料采样网格索引，灰色表示无效几何，marker 处仍显示求解出的位移。预览只读取 `xyz_out / displacement / valid_mask`，不要求 NPZ 含置信度字段。
 
@@ -412,40 +416,27 @@ uv run local-recon --view assets/reconstruction/pc/000000_local_result.npz
 分别累加行、列相邻有效 XYZ 的三维距离，并取各条曲线长度的中位数作为代表宽度与高度；
 缺失段按同条曲线的可见平均步长估算。该比例用于整个显示框，不表示弯曲曲面能严格无失真地展开到平面。
 
-完整重建和独立局部重建默认将结果 NPZ 保存到 `reconstruction.output_dir/pc/`，目录自动创建。
-完整重建同时在 `assets/reconstruction/pics/` 保存与 NPZ 同名的预览 PNG；独立局部重建默认不保存预览图片。
-显式 `--output` 指定结果路径；加 `--show` 打开窗口。已有结果可直接查看：
+完整重建默认将结果 NPZ 保存到 `reconstruction.output_dir/pc/`，目录自动创建，并在 `assets/reconstruction/pics/` 保存与 NPZ 同名的预览 PNG。
+显式 `--output` 指定结果路径；加 `--show` 或 `--preview-output` 打开或导出窗口图。
 
-```bash
-uv run local-recon --view assets/reconstruction/pc/000000_local_result.npz
-```
-
-旧 v1 几何和 v4/v5 LUT 可按旧模板参数路径读取；不会自动转换成新的参考弧长语义。本次修改 CPU 路径，JAX 独立数值接口保留。
+旧 v1 几何和 v4/v5 LUT 可按旧模板参数路径读取。局部求解使用 JAX CUDA，沿用输入包声明的坐标约定。
 
 ## 7. 单张图片完整重建
 
 整体重建、局部重建和预览均位于 `reconstruction/`，`reconstruction/recon.py` 为完整流程入口，命令为 `uv run recon`。
-`reconstruction/recon_batch.py` 提供 `uv run recon-batch`，单张图片依次使用 table、mlp3、mlp5、mlp6、mlp8 重建。
-原来的局部重建位于 `reconstruction/local_recon.py`，原 `recon-local` 命令仍可使用，也可使用 `local-recon`。
+完整重建需要 JAX CUDA 设备，`local_reconstruction.linear_solver` 选择 GPU 上的局部线性求解器。
 
 ```bash
 uv run recon --config config.yaml \
   --image assets/cali_norm_pics/capture_20261016_184356_361449.npz
 # 可指定结果路径并显示预览：
 uv run recon --image input.png --output assets/reconstruction/pc/result.npz --show
-# 五种 LUT 的 NPZ 和 PNG 分别集中到 pc/<图片名>_batch/ 与 pics/<图片名>_batch/：
-uv run recon-batch --config config.yaml --image assets/test_pics/3b2.npz
 ```
 
-配置段 `reconstruction` 指定 `reference_image`、`output_dir` 和 `match_surface_aspect`；模型和网格由 `normal_calibration.method` 的同版本指针统一选择。
+配置段 `reconstruction` 指定 `reference_image`、`calibration_file`、`output_dir` 和 `match_surface_aspect`；模型与同目录材料网格、参考图组成配对标定。
 程序用参考图固定 marker ID，独立拟合当前曲面，按与 LUT 配套的材料网格分别采样两张图，
 然后调用相同的局部求解和保存函数。默认在 `output_dir/pc/` 保存 `<图片名>_local_result.npz`，在 `assets/reconstruction/pics/` 保存同名 PNG，不生成中间输入包。
 相机、模板、材料身份及颜色约定不一致时拒绝使用；不自动训练或替换 LUT。
-
-批量入口按各方法的版本名选择最新完整模型与配套网格，包含训练候选，并打印版本及验证状态。
-结果文件分别命名为 `table.npz`、`mlp3.npz`、`mlp5.npz`、`mlp6.npz`、`mlp8.npz`，预览采用同名 PNG。
-NPZ 根目录遵循 `reconstruction.output_dir/pc/`，PNG 根目录固定为 `assets/reconstruction/pics/`；重复运行覆盖同名产物。
-批量入口的 `--output` 指定本次 NPZ 目录，共享参考图、显示和求解精度参数。
 
 `lut/<方法>/<版本>/lut_material_grid.npz` 随图片法向标定的最终模型发布，
 每次从同批 reference 坐标图生成，基准尺寸取本批 reference 的 observation 网格。
@@ -453,7 +444,7 @@ NPZ 根目录遵循 `reconstruction.output_dir/pc/`，PNG 根目录固定为 `as
 长边点数取 observation 配置的较大维度，短边间隔数取长边间隔数乘物理短长比后四舍五入。
 冻结逆网格在共同规则 st 上插值原生参数，参考与当前 XYZ、UV、颜色均重新计算；重建期间 LUT 与网格文件不变。
 也支持匹配 LUT 的完整参考弧长图，直接反解新网格。
-设为 `false` 时严格使用 observation 行列数。独立 `local-recon --input` 仍使用输入包自带网格。
+设为 `false` 时严格使用 observation 行列数。
 旧批次的原始 17 张标定照片及参考图保留在 `lut_source_images/`，来源记录不作为当前 LUT 的配套声明。
 过期光场素材、模型、实验、测试重建结果和未使用的训练检查点已清理；
 当前法向标定资料、新批次标定照片与相机标定保留。
@@ -466,12 +457,14 @@ NPZ 根目录遵循 `reconstruction.output_dir/pc/`，PNG 根目录固定为 `as
 | 位置 | 职责 |
 |---|---|
 | `reconstruction/recon.py / reconstruction/pipeline.py` | 单张图片的整体曲面、颜色配对和局部重建编排 |
-| `reconstruction/recon_batch.py` | 单张图片固定五种 LUT 重建，按图片名集中保存 NPZ 与预览 |
-| `calibrate/calibrate_camera.py` | 相机标定 CLI，解析参数并启动采集标定 |
+| `calibrate/calibrate_camera.py` | 单目相机一键标定 CLI，支持实时采图自动标定与 `--from-images` 离线重标定 |
+| `calibrate/calibrate_stereo.py` | ZED 双目相机标定 CLI，支持实时采图自动标定与 `--from-images` 离线重标定 |
 | `calibrate/calibrate_norm.py` | 法向标定 CLI，解析参数并选择阶段 |
 | `calibrate/visualize_norm.py` | 法向标定可视化质检 CLI |
 | `calibrate/analyze_ambiguities.py` | 色差/法向歧义诊断与改进实验 CLI |
-| `calibrate/utils/camera_calibration.py` | 标定板检测、相机拟合、异常帧剔除、采集界面和结果保存 |
+| `calibrate/utils/coded_circle_board.py` | 7×5 带 5 个大定位圆标定板的公共检测、亚像素精化、后台取帧与预览叠加 |
+| `calibrate/utils/camera_calibration.py` | 单目相机 15 标定 + 5 验证、异常帧剔除、一键采集验证界面及 YAML/NPZ 同步覆盖 |
+| `calibrate/utils/stereo_calibration.py` | 双目联合标定、立体校正、极线与三角化间距验证及 YAML/JSON 保存 |
 | `calibrate/utils/norm_pipeline.py` | 图片准备、缓存、重拟合、颜色/标签组合、样本和整图验证 |
 | `calibrate/utils/manual_norm_regions.py` | 接触语义和三面板回调适配，由法向标定的 annotate 阶段调用 |
 | `calibrate/utils/visualize_norm.py` | 色差、p/q 映射、LUT 切片及拟合/独立验证报告生成 |
@@ -493,8 +486,9 @@ NPZ 根目录遵循 `reconstruction.output_dir/pc/`，PNG 根目录固定为 `as
 | `utils/color_difference.py` | BT.709 逆传递、有符号色差与色差示意 |
 | `utils/normal_mapping.py` | LUT 数据、构建、原始查询 |
 | `utils/reconstruction_interface.py` | 三套网格和坐标类型 |
-| `reconstruction/get_surface.py / reconstruction/local_recon.py` | 文件适配、CLI 与推理策略；兼容导出旧接口 |
-| `reconstruction/viewer.py` | 局部重建 NPZ 的三维曲面、位移两图显示和图片导出；由保存函数及 `local-recon --view` 调用 |
+| `reconstruction/get_surface.py` | 整体曲面导出、材料坐标文件适配与旧接口兼容 |
+| `reconstruction/viewer.py` | 局部重建 NPZ 的三维曲面、彩色位移和浮雕预览；由保存函数调用 |
+| `reconstruction/relief.py` | 在位移网格上补齐 marker 遮挡区域并生成灰度浮雕光照 |
 | `slope_color_audit.py` | 独立离线诊断：对照色差和坡度，统计位移正负交界，输出图、CSV、JSON；不参与主流程 |
 
 底层 utils 不反向导入 calibrate，不读配置、不创建 GUI、不读取 provider 的隐式状态。采集工具保留，曲面有效域由黑框内部轮廓提供。仓库不包含背景光场生成算法。

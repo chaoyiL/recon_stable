@@ -1,9 +1,11 @@
-"""Fast CPU surface rendering and explicit observed/inferred marker overlays."""
+"""Render GPU-evaluated surface vertices and observed/inferred marker overlays."""
 
 import cv2
+import jax
 import numpy as np
 
 from utils.image_io import linear_rgb_to_bgr8, validate_linear_rgb
+from utils.jax_device import enable_x64, require_gpu_device
 try:
     from .surface import local_coordinates
 except ImportError:  # Direct execution from this directory.
@@ -60,7 +62,9 @@ class SurfaceView:
             np.linspace(model.xy[:, 1].min(), model.xy[:, 1].max(), 29),
         )
         self.uv = np.column_stack((xx.ravel(), yy.ravel()))
-        self.basis = model.basis(self.uv)
+        self.device = require_gpu_device()
+        with enable_x64():
+            self.basis = jax.device_put(model.basis(self.uv), self.device)
         grid = np.arange(len(self.uv)).reshape(29, 17)
         self.faces = np.column_stack(
             (
@@ -73,9 +77,13 @@ class SurfaceView:
         self.rotation = cv2.Rodrigues(np.array([0.95, -0.35, -0.25]))[0]
         self.scale = min(width, height) * 0.72 / max(np.ptp(model.xy, axis=0))
 
-    def render(self, coeff, info, fps=0.0):
+    def evaluate_vertices(self, coefficients):
+        with enable_x64():
+            return jax.device_get(self.basis @ jax.device_put(coefficients, self.device))
+
+    def render(self, vertices, points, info, fps=0.0):
         canvas = np.full((self.height, self.width, 3), 247, np.uint8)
-        if coeff is None:
+        if vertices is None:
             cv2.putText(
                 canvas,
                 "No current 3D estimate",
@@ -95,9 +103,8 @@ class SurfaceView:
                 1,
             )
             return canvas
-        points = self.model.B @ coeff
         _, rotation, origin = local_coordinates(points, self.model.xy)
-        local = (self.basis @ coeff - origin) @ rotation.T
+        local = (vertices - origin) @ rotation.T
         view = local @ self.rotation.T
         pixels = np.rint(
             view[:, :2] * [self.scale, -self.scale] + [self.width * 0.5, self.height * 0.55]
@@ -153,8 +160,7 @@ class SurfaceView:
         )
         return canvas
 
-    def save_obj(self, path, coeff):
-        vertices = self.basis @ coeff
+    def save_obj(self, path, vertices):
         with open(path, "w", encoding="utf-8") as f:
             f.write("# camera XYZ, mm; bicubic interpolation, not measured between marks\n")
             for v in vertices:

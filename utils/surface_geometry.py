@@ -289,3 +289,37 @@ def local_slopes_to_normals(slopes, reference_normals, tangent_frames):
     lengths = np.linalg.norm(normals, axis=-1)
     valid = np.isfinite(normals).all(axis=-1) & (lengths > 1e-12)
     return np.where(valid[..., None], normals / np.maximum(lengths[..., None], 1e-15), 0), valid
+
+
+def estimate_grid_spacing_mm(xyz: np.ndarray, valid_mask: np.ndarray) -> tuple[float, float]:
+    """Return median 3D arc step sizes (row_step_mm, col_step_mm) on a surface grid."""
+    points = np.asarray(xyz, np.float64)
+    valid = np.asarray(valid_mask, np.bool_)
+    if points.ndim != 3 or points.shape[-1] != 3 or valid.shape != points.shape[:2]:
+        raise ValueError("xyz 必须为 HxWx3，valid_mask 必须为 HxW")
+    finite = valid & np.isfinite(points).all(axis=-1)
+    row_edges = finite[1:, :] & finite[:-1, :]
+    col_edges = finite[:, 1:] & finite[:, :-1]
+    if not row_edges.any() or not col_edges.any():
+        raise ValueError("有效曲面网格缺少相邻节点，无法估计物理步长")
+    row_steps = np.linalg.norm(points[1:, :] - points[:-1, :], axis=-1)[row_edges]
+    col_steps = np.linalg.norm(points[:, 1:] - points[:, :-1], axis=-1)[col_edges]
+    row_step = float(np.median(row_steps))
+    col_step = float(np.median(col_steps))
+    if not (np.isfinite(row_step) and np.isfinite(col_step) and row_step > 0 and col_step > 0):
+        raise ValueError("曲面网格物理步长必须为正有限数")
+    return row_step, col_step
+
+
+def physical_disk_kernel(radius_mm: float, grid_spacing_mm: tuple[float, float]) -> np.ndarray:
+    """Return a boolean elliptical structuring element for a physical circle of radius_mm."""
+    radius = float(radius_mm)
+    row_step, col_step = float(grid_spacing_mm[0]), float(grid_spacing_mm[1])
+    if (not np.isfinite(radius) or radius < 0
+            or not np.isfinite(row_step) or not np.isfinite(col_step)
+            or row_step <= 0 or col_step <= 0):
+        raise ValueError("radius_mm 必须非负有限，grid_spacing_mm 必须为正有限二元组")
+    ry = int(np.floor((radius + 1e-12) / row_step))
+    rx = int(np.floor((radius + 1e-12) / col_step))
+    dy, dx = np.ogrid[-ry:ry + 1, -rx:rx + 1]
+    return ((dy * row_step) ** 2 + (dx * col_step) ** 2) <= (radius ** 2 + 1e-12)

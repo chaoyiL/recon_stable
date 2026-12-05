@@ -10,6 +10,7 @@ from pathlib import Path
 
 import cv2
 
+from hardware.led_transport import apply_lightfield
 from utils.camera import open_camera
 from utils.color_difference import (
     CAMERA_RGB_TRANSFER_FUNCTION,
@@ -24,6 +25,7 @@ from utils.config import (
 from utils.image_io import linear_rgb_to_bgr8, save_linear_image
 
 DEFAULT_CONFIG_PATH = Path(__file__).with_name("config.yaml")
+DEFAULT_VIDEO_FPS = 10.0
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
 VIDEO_SUFFIXES = {".mp4", ".avi", ".mov", ".mkv"}
 
@@ -68,19 +70,12 @@ def video_output_path(configured_path: Path) -> Path:
     return candidate
 
 
-def recording_fps(camera_fps: float, fallback: float = 30.0) -> float:
-    """过滤部分相机后端返回的 0、NaN 等无效帧率。"""
-    if math.isfinite(camera_fps) and 1.0 <= camera_fps <= 240.0:
-        return float(camera_fps)
-    return float(fallback)
-
-
 def save_video_manifest(
     output_dir: Path,
     fps: float,
     frames: list[dict[str, int | float | str]],
 ) -> bool:
-    """Write the frame index and nominal time for a completed recording."""
+    """Write the nominal FPS and each saved frame's actual relative time."""
     manifest = {
         "format_version": 1,
         "color_space": "linear_rgb",
@@ -107,6 +102,10 @@ def main() -> None:
         default=DEFAULT_CONFIG_PATH,
         help=f"YAML 配置文件，默认 {DEFAULT_CONFIG_PATH}",
     )
+    lightfield = parser.add_mutually_exclusive_group()
+    lightfield.add_argument("--lightfield", help="选择光场预设名称或 JSON 文件")
+    lightfield.add_argument("--keep-lightfield", action="store_true", help="使用灯带当前光场")
+    parser.add_argument("--led-port", help="覆盖配置中的灯带串口")
     args = parser.parse_args()
 
     try:
@@ -130,9 +129,21 @@ def main() -> None:
         video_save_path = Path(raw_video_save_path).expanduser()
         if not video_save_path.is_absolute():
             video_save_path = config_path.parent/video_save_path
+        video_fps = capture_section.get("video_fps", DEFAULT_VIDEO_FPS)
+        if type(video_fps) not in (int, float) or not 1 <= video_fps <= 240:
+            raise ConfigError("capture.video_fps 必须是 1–240 之间的数字")
+        video_interval_ns = math.ceil(1_000_000_000 / video_fps)
     except ConfigError as error:
         print(f"配置错误: {error}", file=sys.stderr)
         sys.exit(2)
+
+    if not args.keep_lightfield:
+        try:
+            preset = apply_lightfield(config_path, args.lightfield, port=args.led_port)
+        except (OSError, ValueError, RuntimeError) as error:
+            parser.exit(1, f"光场加载失败：{error}\n")
+        if preset is not None:
+            print(f"已加载光场 {preset.stem}")
 
     cap = open_camera(
         camera.device,
@@ -163,10 +174,9 @@ def main() -> None:
     window = "camera preview"
     cv2.namedWindow(window, cv2.WINDOW_NORMAL)
     active_video_dir: Path | None = None
-    video_fps = 0.0
-    video_start_time: float | None = None
+    video_start_ns = 0
+    next_video_frame_ns = 0
     frame_records: list[dict[str, int | float | str]] = []
-    recorded_frames = 0
 
     try:
         while True:
@@ -175,53 +185,39 @@ def main() -> None:
                 print("读取帧失败", file=sys.stderr)
                 break
 
+            frame_time_ns = time.monotonic_ns()
             linear_rgb = bgr8_to_linear_rgb(frame)
-            if active_video_dir is not None:
-                frame_time = time.monotonic()
-                if video_start_time is None:
-                    video_start_time = frame_time
-                timestamp_s = frame_time - video_start_time
-                frame_name = f"frame_{recorded_frames:06d}.npz"
-                frame_path = active_video_dir / frame_name
+            if active_video_dir is not None and frame_time_ns >= next_video_frame_ns:
+                index = len(frame_records)
+                if index == 0:
+                    video_start_ns = frame_time_ns
+                frame_name = f"frame_{index:06d}.npz"
                 try:
-                    save_linear_image(frame_path, linear_rgb)
+                    save_linear_image(active_video_dir / frame_name, linear_rgb)
                 except OSError as error:
                     print(f"录像帧保存失败: {error}", file=sys.stderr)
                     save_video_manifest(active_video_dir, video_fps, frame_records)
                     active_video_dir = None
-                    video_start_time = None
-                    frame_records = []
-                    recorded_frames = 0
                 else:
                     frame_records.append({
-                        "index": recorded_frames,
-                        "timestamp_s": timestamp_s,
+                        "index": index,
+                        "timestamp_s": (frame_time_ns - video_start_ns) / 1_000_000_000,
                         "file": frame_name,
                     })
-                    recorded_frames += 1
+                    next_video_frame_ns = frame_time_ns + video_interval_ns
 
             display_frame = linear_rgb_to_bgr8(linear_rgb)
+            recording = active_video_dir is not None
             cv2.putText(
                 display_frame,
-                "LINEAR RGB",
+                f"REC {len(frame_records)} frames" if recording else "LINEAR RGB",
                 (16, 36),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.7,
-                (255, 255, 255),
+                (0, 0, 255) if recording else (255, 255, 255),
                 2,
                 cv2.LINE_AA,
             )
-            if active_video_dir is not None:
-                cv2.putText(
-                    display_frame,
-                    f"REC  {recorded_frames}",
-                    (16, 68),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.9,
-                    (0, 0, 255),
-                    2,
-                    cv2.LINE_AA,
-                )
             cv2.imshow(window, display_frame)
             key = cv2.waitKey(1) & 0xFF
 
@@ -236,13 +232,11 @@ def main() -> None:
                 except (OSError, ValueError) as error:
                     print(f"开始录像失败: {error}", file=sys.stderr)
                     continue
-                video_fps = recording_fps(float(cap.get(cv2.CAP_PROP_FPS)))
-                video_start_time = None
+                next_video_frame_ns = 0
                 frame_records = []
-                recorded_frames = 0
                 print(
                     f"开始录像: {active_video_dir} "
-                    f"({frame.shape[1]}x{frame.shape[0]}, {video_fps:.2f} FPS)"
+                    f"({frame.shape[1]}x{frame.shape[0]}, 最多 {video_fps:g} FPS)"
                 )
             elif key == ord("s"):
                 if active_video_dir is None:
@@ -252,11 +246,8 @@ def main() -> None:
                     active_video_dir, video_fps, frame_records
                 )
                 result = "录像已保存" if manifest_saved else "录像帧已写入，清单保存失败"
-                print(f"{result}: {active_video_dir}（{recorded_frames} 帧）")
+                print(f"{result}: {active_video_dir}（{len(frame_records)} 帧）")
                 active_video_dir = None
-                video_start_time = None
-                frame_records = []
-                recorded_frames = 0
             elif key == ord("p") and save_path:
                 try:
                     output_path = capture_output_path(save_path)
@@ -270,7 +261,7 @@ def main() -> None:
                 active_video_dir, video_fps, frame_records
             )
             result = "录像已保存" if manifest_saved else "录像帧已写入，清单保存失败"
-            print(f"{result}: {active_video_dir}（{recorded_frames} 帧）")
+            print(f"{result}: {active_video_dir}（{len(frame_records)} 帧）")
         cap.release()
         cv2.destroyAllWindows()
 

@@ -10,6 +10,13 @@ led_controller:
   brightness: 30
   rgb_scale: [1.0, 1.0, 0.35]
 
+lightfield:
+  port: /dev/ttyACM0
+  default_preset: optical_optimize/slope_625mm_20261124_preset.json
+  presets:
+    lightfield1: optical_optimize/lightfield1_preset.json
+    lightfield2: optical_optimize/lightfield2_preset.json
+
 # 相机与采集
 camera:
   device: 2
@@ -22,20 +29,39 @@ camera:
 
 capture:
   # 图片保存 float32 线性 RGB NPZ；录像保存逐帧 NPZ 和 manifest.json。
-  save: ~/recon_stable/assets/cali_norm_pics
-  video_save: ~/recon_stable/assets/cali_lightfield_videos
+  save: ~/recon_stable/assets/pics
+  video_save: assets/cali_norm_videos
+  video_fps: 10
+
+# 仅在视频评估中按“图像采集时间 + 偏移”查询 WinRDS。0 使用原始记录时间。
+# 6 mm 验证录像的位置/位移 RMSE 分别在 −20/−21 ms 最小，三条轨迹复核使用 −20 ms。
+video_evaluation:
+  measurement_time_offset_ms: -20
+  # 复用已验证的扫描范围（20 fps 录像的前后各两个帧周期）和 1 ms 扫描步长。
+  scan_min_ms: -100
+  scan_max_ms: 100
+  scan_step_ms: 1
+  # 8.33 mm 原三轨相邻三维位移向量误差的 Q3 + 1.5 IQR，单位 mm。
+  jump_threshold_mm: 0.5098676981143181
 
 calibration:
-  board_type: circles
-  circle_pattern: asymmetric
-  board_cols: 4
+  # 7x5 带 5 个大定位圆的黑底白圆点标定板（与双目标定共用）；共采集 20 张（15 张标定 + 5 张独立验证）。
+  board_cols: 7
   board_rows: 5
-  square_size_mm: 35
-  min_samples: 12
+  spacing_mm: 25.0
+  # 单目标定独立曝光（与胶皮采集的 camera.exposure 解耦）：auto 开启自动曝光（30 FPS 自适应室光），也可填手动值如 400 / 500。
+  exposure: auto
+  calibration_samples: 15
+  validation_samples: 5
+  split_seed: 42
   max_view_error_px: 1.0
   outlier_sigma: 2.5
   outlier_max_rounds: 5
-  output: ~/recon_stable/assets/camera_calibration.yaml
+  fix_k3: true
+  rational_model: false
+  images_dir: assets/mono_calib_images
+  output: assets/camera_calibration.yaml
+  camera_params_output: reconstruction/surface_reconstruction/data/camera_params.npz
 
 # get-surface 和图片标定使用 marker 黑框内部区域。
 get_surface:
@@ -48,7 +74,7 @@ get_surface:
 # 接触面相对 marker 曲面沿模板 X×Y 法向的有符号距离，单位 mm。
 # 标定和完整重建共用；独立整体重建默认输出 marker 曲面。
 contact_surface:
-  offset_mm: 7.0
+  offset_mm: 8.33
   # 从 marker 外推接缝向两侧过渡的半宽，单位 mm。高斯标准差为半宽的 1/4，0 关闭平滑。
   curvature_smoothing_half_width_mm: 2.0
 
@@ -78,8 +104,18 @@ normal_calibration:
   sphere_side: positive_normal
   boundary_model: zero_boundary_displacement
   annotations_file: assets/normal_calibration/manual_regions.yaml
-  # 原图中接触轮廓向外扩张的像素半径，用于背景检查与光场训练采样。
+  # 原图中的背景排除距离，光场训练、留出和实测背景实验从球体投影起算。
   background_contact_exclusion_margin_px: 40
+  # 深压入帧（压入深度超过 deep_contact_depth_mm）的背景保护圈半径，抑制 40-60 px 弹性漏斗外溢。
+  deep_contact_depth_mm: 3.0
+  deep_background_contact_exclusion_margin_px: 60
+  # 训练数据分段上限（mm）：LUT 剔除超深压入，背景保留深压大曲率并排除压穿帧。
+  lut_max_indentation_depth_mm: 4.5
+  background_max_indentation_depth_mm: 6.0
+  # 配对 MLP8 训练时每帧采入的背景零斜率样本相对接触样本的比例（0.25 对应约 20% 背景锚点，0 关闭）。
+  background_zero_slope_ratio: 0.25
+  # Hertz 刚性贴紧核心半径比例 α（乘在球与基准面交圆半径 a_geom 上），取值范围 (0, 1]；8.2 mm 消融最优为 0.65。
+  contact_core_radius_fraction: 0.65
   work_dir: assets/normal_calibration/black_frame
   input_file: assets/normal_calibration/black_frame/normal_samples.npz
   lut_size: 64
@@ -95,6 +131,10 @@ normal_calibration:
   checks:
     background_max_abs: 0.1
     background_min_fraction: 0.1
+    # 光场整帧留出验证遮住 640×480 原图的右缘卷边。行区间从 0 开始，含首行，末行开区间。
+    background_right_edge_defect:
+      rows: [201, 246]
+      inset_px: 18
     validation_fraction: 0.2
     validation_rms_degrees: 20.0
     maximum_out_of_range_fraction: 0.05
@@ -108,12 +148,13 @@ indentation_analysis:
     step_mm: 0.02
     min_fit_points: 100
     stable_steps: 5
-    rmse_atol_mm: 0.005
-    rmse_rtol: 0.01
+    # 连续窗口 3D 球心相对窗口均值的最大漂移容差（单位 mm）。
+    center_drift_tol_mm: 0.025
 
 reconstruction:
-  reference_image: assets/reference.npz
-  # 模型与材料网格按 normal_calibration.method 从 lut/ 的同一版本读取。
+  reference_image: assets/reference_flat.npz
+  # 法向模型、同目录材料网格与参考图组成配对标定。
+  calibration_file: assets/optical_anno_precise_offset_8p33_core065_merged_20261203/models_all/lut/normal_lut.npz
   # 重建结果 NPZ 保存到 output_dir/pc，完整重建的预览 PNG 保存到 assets/reconstruction/pics。
   output_dir: assets/reconstruction
   # 求解网格按当前整体曲面的实际长宽配比，长边点数取 observation 的较大维度。
@@ -123,25 +164,27 @@ local_reconstruction:
   input_file: null
   output_file: null
   zero_color_protection:
-    # 半径填绝对值。正方向：<=0.08 归零，>=0.15 恢复完整坡度。
-    inner_radius: 0.08
-    outer_radius: 0.15
-    # 负方向：>=-0.03 归零，<=-0.08 恢复完整坡度，中间平滑过渡。
-    negative_inner_radius: 0.03
-    negative_outer_radius: 0.08
-    # RGB 同时有正负时取较大的响应。四个半径均为 0 时关闭整层保护。
+    # 四个半径均为 0，关闭零色差保护以保留完整球冠坡度与球冠拟合精度。
+    inner_radius: 0.0
+    outer_radius: 0.0
+    negative_inner_radius: 0.0
+    negative_outer_radius: 0.0
+  # 物理 Winkler 弹性基底弱筛选泊松阻尼 λ（单位 mm⁻²，衰减长度 L = 1/sqrt(λ)）；0.005 对应 L ≈ 14.1 mm，0 关闭。
+  screened_poisson_lambda_per_mm2: 0.005
   no_contact_constraints:
+    # 供显式传入 trusted_no_contact_mask（如实时启动帧基线）时施加远场软零位移锚定。
     enabled: true
     minimum_startup_valid_fraction: 0.8
     minimum_channel_scale: 0.005
     trusted_score_threshold: 2.5
     contact_guard_score_threshold: 5.0
-    contact_guard_radius_pixels: 20
-    surface_edge_margin_pixels: 4
+    contact_guard_radius_mm: 2.0
+    surface_edge_margin_mm: 1.0
     slope_confidence: 1.0
     displacement_zero_lambda_per_mm2: 0.25
   spectral_poisson_initialization_iterations: 2
-  linear_solver: spectral_pcg
+  # 完整重建在兼容 CUDA 设备上使用原生 LSMR，仍支持显式选择 spectral_pcg。
+  linear_solver: lsmr
   lsmr_atol: 1.0e-6
   lsmr_btol: 1.0e-6
   lsmr_max_iterations: null

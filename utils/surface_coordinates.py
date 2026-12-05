@@ -223,11 +223,12 @@ class SurfaceGrid:
     coordinate_valid: np.ndarray
 
 
-def sample_surface_grid(surface: ParametricSurface, chart: ArcLengthChart, rows: int, columns: int) -> SurfaceGrid:
+def regular_surface_coordinates(
+    chart: ArcLengthChart, rows: int, columns: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return cached native parameters, st, and validity for a regular st grid."""
     if min(rows, columns) < 2:
         raise ValueError('Surface grids require at least 2x2 points')
-    if not np.allclose(surface.parameter_bounds, chart.parameter_bounds, rtol=0, atol=1e-12):
-        raise ValueError('Surface and reference parameter bounds differ')
     key = chart.chart_id, rows, columns
     if key not in chart._cache:
         ss, tt = np.meshgrid(np.linspace(0, 1, columns), np.linspace(0, 1, rows))
@@ -238,7 +239,13 @@ def sample_surface_grid(surface: ParametricSurface, chart: ArcLengthChart, rows:
         for a in (st, parameters, valid):
             a.setflags(write=False)
         chart._cache[key] = parameters, st, valid
-    parameters, st, valid = chart._cache[key]
+    return chart._cache[key]
+
+
+def sample_surface_grid(surface: ParametricSurface, chart: ArcLengthChart, rows: int, columns: int) -> SurfaceGrid:
+    if not np.allclose(surface.parameter_bounds, chart.parameter_bounds, rtol=0, atol=1e-12):
+        raise ValueError('Surface and reference parameter bounds differ')
+    parameters, st, valid = regular_surface_coordinates(chart, rows, columns)
     xyz = np.asarray(surface.evaluate(parameters.reshape(-1, 2)), np.float64).reshape(rows, columns, 3)
     return SurfaceGrid(parameters, st, xyz, valid & np.isfinite(xyz).all(axis=-1))
 
