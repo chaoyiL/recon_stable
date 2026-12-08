@@ -16,18 +16,18 @@ from typing import Any
 import numpy as np
 
 from reconstruction.get_surface import build_reconstruction_provider
+from optical_learning.background import BackgroundMLP
+from optical_learning.model import OpticalPair
 from reconstruction.local_recon import (
     LocalReconstructionResult,
     LocalReconstructionSettings,
     load_local_reconstruction_settings,
-    load_reconstruction_arrays,
     reconstruct_local_surface,
 )
 from reconstruction.pipeline import (
     MaterialSamplingGrid,
     _fit_frame,
     load_sampling_grid,
-    make_reconstruction_input,
     sample_material_map,
 )
 from reconstruction.recon_batch import load_batch_calibrations
@@ -37,13 +37,16 @@ from utils.calibration_store import METHODS
 from utils.image_io import load_linear_image, linear_rgb_to_tracking_bgr8
 from utils.normal_models import load_normal_model
 from utils.surface_domain import extend_surface
+from utils.surface_curvature import compute_surface_curvature
 from utils.surface_geometry import OffsetSurface
+from utils.surface_sampling import sample_linear_rgb_to_surface
 from utils.surface_projection import CameraModel
 
 
 @dataclass(frozen=True)
 class FrozenCalibration:
     model: Any
+    background: BackgroundMLP
     grid: MaterialSamplingGrid
     settings: LocalReconstructionSettings
     calibration_offset_mm: float
@@ -60,14 +63,6 @@ def _source_record(path: Path, root: Path) -> dict:
     except ValueError:
         name = str(path)
     return dict(path=name, sha256=digest.hexdigest(), bytes=path.stat().st_size)
-
-
-def _check_input_declarations(data: dict, metadata: dict) -> None:
-    """Keep the production model identity checks while allowing an experimental offset."""
-    for key in ('coordinate_kind', 'coordinate_chart_id', 'domain_kind', 'frame_convention',
-                'residual_domain', 'color_space', 'rgb_transfer_function'):
-        if key not in data or key not in metadata or data[key] != metadata[key]:
-            raise ValueError(f'Normal model/input declaration mismatch: {key}')
 
 
 @dataclass
@@ -98,7 +93,7 @@ class Study:
 
     @property
     def methods(self) -> tuple[str, ...]:
-        """Return the five frozen model names in their saved batch order."""
+        """Return the frozen mlp8 model name."""
         return tuple(self.models)
 
     def reconstruct(self, method: str, offset_mm: float) -> LocalReconstructionResult:
@@ -121,15 +116,27 @@ class Study:
         current_surface = OffsetSurface(extend_surface(self.current_marker, grid.parameter_bounds), offset)
         reference_map = sample_material_map(reference_surface, self.camera, grid, self.reference_surface_mask)
         current_map = sample_material_map(current_surface, self.camera, grid, self.current_surface_mask)
-        data = make_reconstruction_input(
-            current_map, reference_map, self.current_image, self.reference_image,
-            self.current_surface_mask, self.reference_surface_mask,
-            self.current_marker_mask, self.reference_marker_mask, offset)
-        _check_input_declarations(data, calibration.metadata)
-        xyz, colors, valid, photo, trusted, st = load_reconstruction_arrays(
-            data, expected_metadata=None, include_st=True)
+        photo_source = (self.current_surface_mask & ~self.current_marker_mask
+                        & np.all(self.current_image < 1, axis=-1))
+        observed = sample_linear_rgb_to_surface(self.current_image, current_map.uv, photo_source)
+        half_width = float(calibration.metadata['background_curvature_smoothing_half_width_mm'])
+        curvature = compute_surface_curvature(
+            current_map.xyz, current_map.valid_mask, current_map.coordinates,
+            self.template_xy_mm, smoothing_half_width_mm=half_width)
+        features = np.concatenate((current_map.st, curvature.values), axis=-1).astype(np.float32)
+        valid_bg = (current_map.valid_mask & curvature.valid & observed.valid
+                    & np.isfinite(features).all(axis=-1)
+                    & np.all((current_map.st >= 0) & (current_map.st <= 1), axis=-1))
+        background = np.zeros_like(observed.values, dtype=np.float32)
+        background[valid_bg] = frozen.background.predict(
+            features[valid_bg], curvature_smoothing_half_width_mm=half_width)
+        colors = observed.values - background
+        photo = valid_bg & np.isfinite(colors).all(axis=-1)
+        colors = np.where(photo[..., None], colors, 0).astype(np.float32)
+        trusted = np.zeros_like(photo)
         result = reconstruct_local_surface(
-            xyz, colors, calibration, st=st, valid_mask=valid, photometric_valid_mask=photo,
+            current_map.xyz, colors, calibration, st=current_map.st,
+            valid_mask=current_map.valid_mask, photometric_valid_mask=photo,
             zero_color_inner_radius=settings.zero_color_inner_radius,
             zero_color_outer_radius=settings.zero_color_outer_radius,
             zero_color_negative_inner_radius=settings.zero_color_negative_inner_radius,
@@ -154,7 +161,7 @@ class Study:
 
 def prepare_study(config_path: str | Path, image_path: str | Path, reference_path: str | Path,
                   baseline_dir: str | Path) -> Study:
-    """Freeze the five existing models, their grids, and both tracked marker fits.
+    """Freeze the mlp8 model, its grid, and both tracked marker fits.
 
     ``baseline_dir`` supplies each method's archived grid shape; the model's
     original calibration offset is used only to validate and load its grid.
@@ -209,7 +216,8 @@ def prepare_study(config_path: str | Path, image_path: str | Path, reference_pat
                                   template_xy_mm=session.xy, contact_offset_mm=trained_offset)
         settings = load_local_reconstruction_settings(
             config, input_override=str(image_file), calibration_override=str(artifact.model_file))
-        models[method] = FrozenCalibration(calibration, grid, settings, trained_offset)
+        pair = OpticalPair.from_lut(artifact.model_file.parent, calibration)
+        models[method] = FrozenCalibration(calibration, pair.background, grid, settings, trained_offset)
         chart_file = artifact.grid_file.parent/'reference_coordinates.npz'
         with np.load(chart_file, allow_pickle=False) as chart:
             if str(chart['chart_id']) != grid.chart_id:

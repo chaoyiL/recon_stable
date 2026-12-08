@@ -64,7 +64,7 @@ def train_from_annotation_run(
     labels = labels.expanduser().resolve()
     labels_digest = sha256(labels.read_bytes()).hexdigest()
 
-    settings = replace(parse_settings(config), work_dir=work, method='mlp8', export_output=False)
+    settings = replace(parse_settings(config), work_dir=work, method='mlp8')
     settings.require_sphere()
     for field in ('sphere_radius_mm', 'sphere_side'):
         if field in annotation_report and annotation_report[field] != getattr(settings, field):

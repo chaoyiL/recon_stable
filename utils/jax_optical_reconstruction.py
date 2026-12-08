@@ -7,22 +7,16 @@ import jax.numpy as jnp
 
 from optical_learning.background import logits
 from utils.color_protection import signed_color_protection_factors
-from utils.jax_local_reconstruction import (
-    lookup_slopes_jax, prepare_local_geometry_jax, solve_local_surface_jax,
-)
-from utils.normal_mapping import NormalCalibration
+from utils.jax_local_reconstruction import prepare_local_geometry_jax, solve_local_surface_jax
 from utils.normal_mlp import MLPCalibration
 
 
 def normal_model_parameters(calibration):
-    """Return the model kind and the arrays used for device-side slope inference."""
-    if isinstance(calibration, NormalCalibration):
-        return 'table', (calibration.slopes, calibration.variances,
-                         calibration.color_min, calibration.color_max, calibration.sigma_ref2)
-    if isinstance(calibration, MLPCalibration):
-        return calibration.method, (calibration.weights, calibration.biases,
-                                    calibration.feature_mean, calibration.feature_scale)
-    raise TypeError('Expected a normal LUT or MLP calibration')
+    """Return the mlp8 declaration and arrays used for device-side slope inference."""
+    if not isinstance(calibration, MLPCalibration) or calibration.method != 'mlp8':
+        raise TypeError('Expected an mlp8 calibration')
+    return 'mlp8', (calibration.weights, calibration.biases,
+                    calibration.feature_mean, calibration.feature_scale)
 
 
 def _seam_geometry(xyz, valid, native, support, bounds):
@@ -81,7 +75,7 @@ def _gaussian_axis(values, sigma, axis):
 
 
 def smooth_surface_curvature_jax(curvature, support, xyz, valid, native, bounds, half_width_mm):
-    """Apply the same physical seam band and normalized Gaussian as the CPU path."""
+    """Apply the shared physical seam band and normalized Gaussian smoothing."""
     if half_width_mm == 0:
         return curvature
     seam, (row_spacing, column_spacing) = _seam_geometry(xyz, valid, native, support, bounds)
@@ -125,16 +119,11 @@ def background_residual_jax(rgb, encoded_st, curvature, weights):
     return rgb - jax.nn.sigmoid(logits(layers, features))
 
 
-def _predict_mlp(colors, st, curvature, support, method, parameters):
+def _predict_mlp(colors, st, curvature, support, parameters):
     weights, biases, mean, scale = parameters
-    features = [colors]
-    valid = jnp.ones(colors.shape[:2], dtype=bool)
-    if method in ('mlp5', 'mlp8'):
-        features.append(st.astype(colors.dtype))
-        valid &= jnp.all((st >= 0) & (st <= 1), axis=-1)
-    if method in ('mlp6', 'mlp8'):
-        features.append(curvature)
-        valid &= support & jnp.isfinite(curvature).all(axis=-1)
+    features = [colors, st.astype(colors.dtype), curvature]
+    valid = (jnp.all((st >= 0) & (st <= 1), axis=-1)
+             & support & jnp.isfinite(curvature).all(axis=-1))
     normalized = (jnp.concatenate(features, axis=-1) - mean) / scale
     zero = normalized.at[..., :3].set(-mean[:3] / scale[:3])
 
@@ -148,39 +137,30 @@ def _predict_mlp(colors, st, curvature, support, method, parameters):
     return slopes, valid
 
 
-def slope_evidence_jax(colors, photo, st, curvature, support, method, parameters, radii,
-                       trusted=None, trusted_confidence=1.):
-    """Evaluate the normal model and apply zero-color and trusted no-contact priors."""
+def slope_evidence_jax(colors, photo, st, curvature, support, parameters, radii,
+                       trusted=None):
+    """Evaluate mlp8 and apply zero-color and trusted no-contact priors."""
     photo = photo & jnp.isfinite(colors).all(axis=-1)
-    if method == 'table':
-        slopes, _, confidence = lookup_slopes_jax(jnp.where(photo[..., None], colors, 0), *parameters, photo)
-        model_valid = photo
-    else:
-        slopes, model_valid = _predict_mlp(colors, st, curvature, support, method, parameters)
-        model_valid &= photo
-        confidence = None
+    slopes, model_valid = _predict_mlp(colors, st, curvature, support, parameters)
+    model_valid &= photo
     attenuation, zero_slope = signed_color_protection_factors(colors, *radii, array_module=jnp)
     prior = photo & zero_slope
     if trusted is not None:
         trusted = photo & trusted
         prior |= trusted
     slopes = jnp.where((model_valid & ~prior)[..., None], slopes * attenuation[..., None], 0)
-    if confidence is not None:
-        confidence = jnp.where(photo & zero_slope, 1., confidence)
-        if trusted is not None:
-            confidence = jnp.where(trusted, jnp.maximum(confidence, trusted_confidence), confidence)
-    return slopes, confidence, model_valid, prior, model_valid | prior, photo
+    return slopes, None, model_valid, prior, model_valid | prior, photo
 
 
-@partial(jax.jit, static_argnames=('method', 'radii', 'linear_solver', 'max_iterations'))
+@partial(jax.jit, static_argnames=('radii', 'linear_solver', 'max_iterations'))
 def reconstruct_residual_grid_jax(points, valid, colors, photo, st, trusted, parameters, *,
-                                  method, radii, trusted_confidence, no_contact_lambda, screened_lambda,
+                                  radii, no_contact_lambda, screened_lambda,
                                   atol, btol, max_iterations, linear_solver):
     """Reconstruct a prepared H×W material grid on the input arrays' device."""
     geometry = prepare_local_geometry_jax(points, valid)
     curvature = curvature_components_jax(geometry)
     slopes, confidence, model_valid, prior, equations, photo = slope_evidence_jax(
-        colors, photo, st, curvature, geometry['valid'], method, parameters, radii, trusted, trusted_confidence)
+        colors, photo, st, curvature, geometry['valid'], parameters, radii, trusted)
     output = solve_local_surface_jax(
         points, valid, geometry, slopes, equations, trusted,
         displacement_zero_lambda_per_mm2=no_contact_lambda, screened_poisson_lambda_per_mm2=screened_lambda,

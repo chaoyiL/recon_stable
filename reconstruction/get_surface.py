@@ -113,7 +113,7 @@ def save_material_coordinates(
         "rgb_transfer_function": np.asarray(CAMERA_RGB_TRANSFER_FUNCTION),
         "surface_mask": np.asarray(surface_mask, np.bool_),
         "observed_linear_rgb": np.asarray(frame_linear_rgb, np.float32),
-        # recon-local reads the observation grid through these aliases.
+        # Offline local reconstruction reads the observation grid through these aliases.
         "xyz": observation.xyz,
         "uv": observation.uv,
         "valid_mask": observation.valid_mask,

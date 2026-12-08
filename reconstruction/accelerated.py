@@ -1,7 +1,6 @@
 """Reusable GPU session for marker-based optical reconstruction."""
 
 from concurrent.futures import ThreadPoolExecutor
-from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
@@ -10,11 +9,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from optical_learning.background import BackgroundMLP, encode_inputs
+from optical_learning.background import encode_inputs
 from optical_learning.model import OpticalPair
 from reconstruction.local_recon import LocalReconstructionResult
 from reconstruction.pipeline import (
-    DEFAULT_CONFIG_PATH, _ImageReconstructionInputs, _aspect_matched_shape, _fit_current_frame,
+    DEFAULT_CONFIG_PATH, _ImageReconstructionInputs, _aspect_matched_shape,
     _fit_current_observations, _fit_frame, _match_current_markers, _resolve_image_inputs,
     load_sampling_grid,
 )
@@ -23,7 +22,7 @@ from reconstruction.surface_reconstruction.markers import (
     MarkerFrameCache, build_marker_image_mask_from_cache, find_tracking_region, marker_reference_sizes,
     prepare_marker_channel,
 )
-from utils.color_difference import require_camera_rgb_transfer, residual_alignment, signed_color_difference_jax
+from utils.color_difference import require_camera_rgb_transfer, residual_alignment
 from utils.color_protection import resolve_zero_color_radii
 from utils.cuda_lsmr import cuda_lsmr_available
 from utils.image_io import (
@@ -42,7 +41,7 @@ from utils.reconstruction_interface import load_material_coordinate_specs
 from utils.surface_curvature import SurfaceCurvature
 from utils.surface_projection import CameraModel
 
-# The offline LSMR tolerance validated on the production grid against SciPy.
+# Warm-start tolerance used to choose float32 LSMR on the production grid.
 _FLOAT32_SOLVER_TOLERANCE = 1e-6
 
 
@@ -52,8 +51,7 @@ class _PreparedGrid:
     native: jax.Array
     st: np.ndarray
     device_st: jax.Array
-    encoded_st: jax.Array | None
-    reference_colors: tuple[jax.Array, jax.Array, jax.Array] | None
+    encoded_st: jax.Array
     extrapolated: np.ndarray
     chart_id: str
 
@@ -92,17 +90,16 @@ class GPUReconstructionSession:
         calibration = inputs.calibration
         require_camera_rgb_transfer(calibration.metadata, 'Normal model')
         self.residual_alignment = residual_alignment(calibration.metadata)
-        self.background: BackgroundMLP | None = None
-        if 'background_model' in calibration.metadata:
-            self.background = OpticalPair.from_lut(inputs.settings.calibration_file.parent, calibration).background
-            if self.background.curvature_smoothing_half_width_mm != inputs.curvature_smoothing_half_width_mm:
-                raise ValueError('Reconstruction curvature smoothing differs from the Background calibration')
+        if 'background_model' not in calibration.metadata:
+            raise ValueError('所选 mlp8 模型缺少 background_model；请用 optical-train 重新生成配对模型')
+        self.background = OpticalPair.from_lut(inputs.settings.calibration_file.parent, calibration).background
+        if self.background.curvature_smoothing_half_width_mm != inputs.curvature_smoothing_half_width_mm:
+            raise ValueError('Reconstruction curvature smoothing differs from the Background calibration')
 
         reference = load_linear_image(inputs.reference_path)
         self.marker_session = build_reconstruction_provider(inputs.config_path).session
         reference_cache = MarkerFrameCache.from_linear_rgb(reference)
         self.reference_fit = _fit_frame(self.marker_session, reference, '参考图', frame_cache=reference_cache)
-        self.reference_tracker = self.marker_session.tracker
         self.camera = CameraModel(self.marker_session.camera, self.marker_session.distortion, reference.shape[:2])
         self.marker_sizes = marker_reference_sizes(reference, self.reference_fit['tracking']['pixels'],
                                                    frame_cache=reference_cache)
@@ -114,7 +111,7 @@ class GPUReconstructionSession:
             tolerance = min(inputs.settings.lsmr_atol, inputs.settings.lsmr_btol)
             solver_dtype = 'float32' if tolerance >= _FLOAT32_SOLVER_TOLERANCE else 'float64'
         self.solver_dtype = solver_dtype
-        self.geometry_dtype = 'float32' if self.background is not None and solver_dtype == 'float32' else None
+        self.geometry_dtype = 'float32' if solver_dtype == 'float32' else None
         if lsmr_backend not in ('auto', 'jax', 'cuda'):
             raise ValueError(f'Unsupported LSMR backend: {lsmr_backend}')
         use_cuda = lsmr_backend != 'jax' and self.linear_solver == 'lsmr' and solver_dtype == 'float32'
@@ -122,14 +119,12 @@ class GPUReconstructionSession:
         if lsmr_backend == 'cuda' and self.lsmr_backend != 'cuda':
             raise ValueError('原生 CUDA 求解需要兼容设备上的 float32 LSMR 和已构建的扩展')
         # Two independent channels can prepare marker evidence for the same frame.
-        self._marker_workers = (ThreadPoolExecutor(max_workers=2, thread_name_prefix='recon-marker')
-                                if self.background is not None else None)
+        self._marker_workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix='recon-marker')
         self.radii = resolve_zero_color_radii(
             inputs.settings.zero_color_inner_radius, inputs.settings.zero_color_outer_radius,
             inputs.settings.zero_color_negative_inner_radius, inputs.settings.zero_color_negative_outer_radius)
 
         self._width_height = jax.jit(self._sample_width_height)
-        self._sample = jax.jit(sample_material_frame_jax)
         self._solve = jax.jit(self._reconstruct_grid, static_argnames=('return_residual',))
         template = self.marker_session.xy
         self.bounds = (template.min(axis=0), template.max(axis=0))
@@ -137,19 +132,13 @@ class GPUReconstructionSession:
             self.device_bounds = self._put(self.bounds)
             self.device_camera = self._put((self.camera.matrix, self.camera.distortion.ravel()))
             self.offset = self._put(inputs.contact_offset_mm)
-            self.normal_method, normal_parameters = normal_model_parameters(calibration)
+            normal_method, normal_parameters = normal_model_parameters(calibration)
+            if normal_method != 'mlp8':
+                raise ValueError(f'Unsupported normal model method: {normal_method!r}')
             self.normal_parameters = self._put(normal_parameters)
-            self.background_parameters = None
-            self.reference_inputs = None
-            if self.background is not None:
-                background = self.background
-                self.background_parameters = self._put((background.layers, background.curvature_mean,
-                                                         background.curvature_scale))
-            else:
-                reference_fit = self.reference_fit
-                marker_mask = self._marker_mask(reference_fit, reference_cache)
-                self.reference_inputs = self._put((reference_fit['coefficients'], reference_fit['inner_region'].mask,
-                                                   reference, marker_mask))
+            background = self.background
+            self.background_parameters = self._put((background.layers, background.curvature_mean,
+                                                     background.curvature_scale))
             self._grid(self.pilot_shape)
 
     def __enter__(self):
@@ -183,17 +172,9 @@ class GPUReconstructionSession:
             native, st = self._put((source.parameters, source.st))
             lower, upper = self.bounds
             extrapolated = np.any((source.parameters < lower) | (source.parameters > upper), axis=-1)
-            encoded = None
-            reference_colors = None
-            if self.background_parameters is not None:
-                features = np.concatenate((source.st, np.zeros((*shape, 3), np.float32)), axis=-1)
-                encoded = self._put(encode_inputs(features, np.zeros(3, np.float32), np.ones(3, np.float32))[..., :-3])
-            else:
-                coefficients, surface_mask, image, marker_mask = self.reference_inputs
-                _, _, valid, rgb, photo, normals_valid = self._sample(
-                    coefficients, basis, self.offset, *self.device_camera, surface_mask, image, marker_mask)
-                reference_colors = (rgb, valid & photo, jnp.all(normals_valid))
-            self.grids[shape] = _PreparedGrid(basis, native, source.st, st, encoded, reference_colors,
+            features = np.concatenate((source.st, np.zeros((*shape, 3), np.float32)), axis=-1)
+            encoded = self._put(encode_inputs(features, np.zeros(3, np.float32), np.ones(3, np.float32))[..., :-3])
+            self.grids[shape] = _PreparedGrid(basis, native, source.st, st, encoded,
                                               extrapolated, source.chart_id)
         return self.grids[shape]
 
@@ -206,7 +187,7 @@ class GPUReconstructionSession:
 
     def _reconstruct_grid(self, coefficients, basis, offset, camera, mask, image, marker_mask,
                           native, st, encoded_st, bounds, normal_parameters, background_parameters,
-                          reference_colors, *, return_residual=False):
+                          *, return_residual=False):
         xyz, _, valid, rgb, photo, normals_valid = sample_material_frame_jax(
             coefficients, basis, offset, *camera, mask, image, marker_mask)
         tangents_valid = jnp.all(normals_valid)
@@ -218,17 +199,11 @@ class GPUReconstructionSession:
         curvature = smooth_surface_curvature_jax(
             raw_curvature, support, smoothing_xyz, valid, native, bounds,
             self.inputs.curvature_smoothing_half_width_mm)
-        if background_parameters is None:
-            reference_rgb, reference_photo, reference_normals_valid = reference_colors
-            tangents_valid &= reference_normals_valid
-            photo = photo & reference_photo
-            residual = signed_color_difference_jax(rgb, reference_rgb, photo)
-        else:
-            photo = photo & support & jnp.isfinite(curvature).all(axis=-1)
-            residual = background_residual_jax(rgb, encoded_st, curvature, background_parameters)
-            residual = jnp.where(photo[..., None], residual, 0)
+        photo = photo & support & jnp.isfinite(curvature).all(axis=-1)
+        residual = background_residual_jax(rgb, encoded_st, curvature, background_parameters)
+        residual = jnp.where(photo[..., None], residual, 0)
         slopes, confidence, model_valid, prior, equations, photo = slope_evidence_jax(
-            residual, valid & photo, st, raw_curvature, support, self.normal_method, normal_parameters, self.radii)
+            residual, valid & photo, st, raw_curvature, support, normal_parameters, self.radii)
         settings = self.inputs.settings
         output = solve_local_surface_jax(
             xyz, valid, geometry, slopes, equations, jnp.zeros_like(valid),
@@ -296,20 +271,11 @@ class GPUReconstructionSession:
         return fit, mask
 
     def _reconstruct(self, image, tracking_bgr, *, return_residual):
-        session = self.marker_session
         frame_cache = (MarkerFrameCache.from_linear_rgb(image) if tracking_bgr is None
                        else MarkerFrameCache(tracking_bgr))
-        predicted_mask = None
-        if self.background is not None:
-            image_device = self._put(image)
-            fit, predicted_mask = self._fit_paired_frame(frame_cache)
-            coefficients, mask = self._put((fit['coefficients'], fit['inner_region'].mask))
-        else:
-            session.tracker = deepcopy(self.reference_tracker)
-            session.shape_failed_frames = session.lost_frames = 0
-            fit = _fit_current_frame(session, image, self.reference_fit, learned_background=False,
-                                     frame_cache=frame_cache)
-            coefficients, mask, image_device = self._put((fit['coefficients'], fit['inner_region'].mask, image))
+        image_device = self._put(image)
+        fit, predicted_mask = self._fit_paired_frame(frame_cache)
+        coefficients, mask = self._put((fit['coefficients'], fit['inner_region'].mask))
         shape = self.pilot_shape
         lengths = None
         if self.inputs.match_aspect:
@@ -328,7 +294,7 @@ class GPUReconstructionSession:
         output, curvature, support, tangents_valid, residual = jax.device_get(self._solve(
             coefficients, grid.basis, self.offset, self.device_camera, mask, image_device, marker_mask,
             grid.native, grid.device_st, grid.encoded_st, self.device_bounds,
-            self.normal_parameters, self.background_parameters, grid.reference_colors,
+            self.normal_parameters, self.background_parameters,
             return_residual=return_residual))
         if not tangents_valid:
             raise ValueError('Contact-surface offset encountered a degenerate tangent')

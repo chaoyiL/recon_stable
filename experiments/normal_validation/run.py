@@ -152,7 +152,7 @@ def _prepare_frame_caches(
     for sample in samples:
         img_path = session / sample.image_name
         img = load_linear_image(img_path)
-        fit = _fit_current_frame(s, img, ref_fit, learned_background=True)
+        fit = _fit_current_frame(s, img, ref_fit)
         ext = extend_surface(BicubicSurfaceAdapter(s.model, fit['coefficients']), grid.parameter_bounds)
         surf = OffsetSurface(ext, offset_mm)
         cur_mask = fit['inner_region'].mask

@@ -1,10 +1,10 @@
 # 球面拟合与法向夹角分析
 
-输入 `recon`、`recon-batch` 或 `local-recon` 输出的局部重建 NPZ，按已知球半径选择球面区域、拟合球心，再计算球心到整体基准面的投影连线夹角。
+输入 `recon` 或 `recon_batch` 模块输出的局部重建 NPZ，按已知球半径选择球面区域、拟合球心，再计算球心到整体基准面的投影连线夹角。
 
 ```bash
 uv run python -m experiments.indentation_analysis \
-  assets/reconstruction/pc/3b2_batch/mlp6.npz
+  assets/reconstruction/pc/3b2_batch/mlp8.npz
 ```
 
 默认从项目 `config.yaml` 读取真实球半径，按候选接触区质心的网格行、列顺序逐个对应，单位为 mm：
@@ -71,7 +71,7 @@ uv run python -m experiments.indentation_analysis.curvature_depth_sweep \
   assets/reconstruction/pc/1b_batch --upper-plot-depth-mm 1.75
 ```
 
-三个球冠及五种 LUT 的实验使用相同入口：
+三个球冠的 mlp8 实验使用相同入口：
 
 ```bash
 uv run python -m experiments.indentation_analysis.curvature_depth_sweep \
@@ -164,7 +164,7 @@ $$
 
 ## 单球图像集批量重建与 RMSE 分布
 
-`sphere_batch_rmse.py` 逐图使用五种 LUT 重建、选取最大主接触连通区、拟合已知半径球面，并汇总每张图的径向 RMSE。启动时复用 `recon-batch` 的版本选择规则，冻结五组模型和材料网格路径，保持整组实验使用相同标定版本。
+`sphere_batch_rmse.py` 逐图使用 mlp8 重建、选取最大主接触连通区、拟合已知半径球面，并汇总每张图的径向 RMSE。启动时复用 `recon_batch` 的版本选择规则，冻结 mlp8 模型和材料网格路径，保持整组实验使用相同标定版本。
 
 ```bash
 uv run python -m experiments.indentation_analysis.sphere_batch_rmse \
@@ -182,22 +182,20 @@ uv run python -m experiments.indentation_analysis.sphere_batch_rmse \
   rmse_summary.json
   rmse_distribution.png
   1b1/
-    table.npz, mlp3.npz, mlp5.npz, mlp6.npz, mlp8.npz
-    pics/                 # 五种方法的重建预览
-    table_analysis/       # 分析报告、深度扫描 CSV/JSON 与拟合掩膜
-    mlp3_analysis/
-    ...
+    mlp8.npz
+    pics/                 # mlp8 重建预览
+    mlp8_analysis/        # 分析报告、深度扫描 CSV/JSON 与拟合掩膜
   1b2/
   ...
 ```
 
-`rmse_per_image.csv` 每个图像/方法组合一行，记录重建和拟合状态、误差阶段、候选/拟合点数、收敛深度、`converged_rmse_mm`、`converged_mse_mm2`、球心和压入深度。单次失败会写入明细，后续组合继续执行。每张图片结束后更新明细与 JSON。
+`rmse_per_image.csv` 每个图像一行，记录重建和拟合状态、误差阶段、候选/拟合点数、收敛深度、`converged_rmse_mm`、`converged_mse_mm2`、球心和压入深度。单次失败会写入明细，后续组合继续执行。每张图片结束后更新明细与 JSON。
 
 主指标使用首次稳定窗口末帧的全部深度拟合点：`RMSE=sqrt(mean((||P-C||-R)^2))`，`MSE=RMSE²`。阈值保持配置值；未收敛状态为 `depth_not_converged`，对应主指标为 `null`，CLI 列出案例供调整阈值。投影失败而深度扫描收敛时，RMSE/MSE 进入统计，投影深度留空。
 
-`rmse_statistics.csv` 每个方法、每种指标一行，包含有效图像数 n、总图像数、均值、总体方差与标准差（`ddof=0`）、样本方差（`ddof=1`）、中位数、极值、四分位数、5%/95% 分位数和 IQR。每张图等权，并提供按拟合点数加权的 pooled 指标。`unit` 和 `variance_unit` 区分 RMSE 的 mm/mm² 与 MSE 的 mm²/mm⁴。
+`rmse_statistics.csv` 每种指标一行，包含有效图像数 n、总图像数、均值、总体方差与标准差（`ddof=0`）、样本方差（`ddof=1`）、中位数、极值、四分位数、5%/95% 分位数和 IQR。每张图等权，并提供按拟合点数加权的 pooled 指标。`unit` 和 `variance_unit` 区分 RMSE 的 mm/mm² 与 MSE 的 mm²/mm⁴。
 
-`rmse_distribution.png` 展示收敛 RMSE 和 MSE 的分布，按样本编号配色。`depth_scan_overview.png` 按样本行、LUT 方法列展示所有扫描曲线和首个收敛点，未收敛案例保留完整曲线并标注。`rmse_summary.json` 保存参数、来源与哈希、明细及统计。
+`rmse_distribution.png` 展示收敛 RMSE 和 MSE 的分布，按样本编号配色。`depth_scan_overview.png` 按样本行展示扫描曲线和首个收敛点，未收敛案例保留完整曲线并标注。`rmse_summary.json` 保存参数、来源与哈希、明细及统计。
 
 已有点云可直接重算分析：
 

@@ -305,7 +305,7 @@ def run_sphere_batch(input_dir: str | Path, config_path: str | Path = DEFAULT_CO
     else:
         calibrations = load_batch_calibrations(config_path)
         if tuple(calibrations) != METHODS:
-            raise ValueError('批量实验需要按固定顺序提供全部五种 LUT')
+            raise ValueError('批量实验需要提供 mlp8 模型和材料网格')
         calibration_info = {
             method: dict(model_file=str(artifacts.model_file), grid_file=str(artifacts.grid_file),
                          version=artifacts.directory.name,
@@ -363,7 +363,7 @@ def run_sphere_batch(input_dir: str | Path, config_path: str | Path = DEFAULT_CO
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description='单球图像文件夹：五 LUT 深度收敛拟合与误差分布统计')
+    parser = argparse.ArgumentParser(description='单球图像文件夹：mlp8 深度收敛拟合与误差分布统计')
     parser.add_argument('input_dir', type=Path, help='单球压入图像文件夹')
     parser.add_argument('--config', type=Path, default=DEFAULT_CONFIG_PATH)
     parser.add_argument('--output-dir', type=Path, help='默认 reconstruction.output_dir/pc/<输入目录名>_series_batch')

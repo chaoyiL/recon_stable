@@ -536,7 +536,7 @@ def main(argv=None) -> int:
     batch = args.batch_dir.expanduser().resolve()
     output = args.output_dir.expanduser().resolve() if args.output_dir else batch/'analysis'
     reports = sorted(batch.glob('*_analysis/analysis.json'),
-                     key=lambda path: (path.parent.name != 'table_analysis', path.parent.name))
+                     key=lambda path: path.parent.name)
     if not reports:
         parser.error(f'{batch}: 需要各方法的 *_analysis/analysis.json 和 fit_selection.npz')
     depth_rows, depth_contacts, curvature_rows, curvature_contacts, maps = [], [], [], [], {}

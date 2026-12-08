@@ -26,7 +26,11 @@ class OpticalPair:
     def from_lut(cls, directory: str | Path, lut: MLPCalibration) -> 'OpticalPair':
         """Bind an already loaded LUT to its background in the LUT directory."""
         directory = Path(directory)
+        if lut.method != 'mlp8':
+            raise ValueError(f'Unsupported normal model method: {lut.method!r}; only mlp8 is supported')
         residual_alignment(lut.metadata)
+        if 'background_model' not in lut.metadata:
+            raise ValueError('mlp8 calibration is missing background_model; rerun optical-train')
         background_path = directory / lut.metadata['background_model']
         with np.load(background_path, allow_pickle=False) as data:
             if str(data['chart_id']) != lut.metadata['coordinate_chart_id']:

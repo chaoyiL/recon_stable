@@ -17,9 +17,6 @@ import numpy as np
 
 
 FEATURE_ORDERS = {
-    'mlp3': ('delta_r', 'delta_g', 'delta_b'),
-    'mlp5': ('delta_r', 'delta_g', 'delta_b', 's', 't'),
-    'mlp6': ('delta_r', 'delta_g', 'delta_b', 'k11', 'k12', 'k22'),
     'mlp8': ('delta_r', 'delta_g', 'delta_b', 's', 't', 'k11', 'k12', 'k22'),
 }
 MODEL_KIND = 'mlp_local_slopes_v1'
@@ -56,31 +53,30 @@ def assemble_normal_features(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return features (..., D) and their validity mask (...).
 
-    The color order is signed linear ΔR, ΔG, ΔB. Curvature is S11, S12,
-    S22 in inverse millimetres in the same tangent frame as local slopes.
-    M6 and M8 require an explicit curvature validity mask.
+    The color order is signed linear ΔR, ΔG, ΔB. Coordinates are normalized
+    material arc length; curvature is S11, S12, S22 in inverse millimetres in
+    the same tangent frame as local slopes. The curvature validity mask is
+    required.
     """
-    if method not in FEATURE_ORDERS:
-        raise ValueError(f'Unknown MLP method: {method}')
+    if method != 'mlp8':
+        raise ValueError(f'Unsupported MLP method: {method!r}; only mlp8 is supported')
     colors = np.asarray(colors, dtype=np.float32)
     if colors.ndim < 1 or colors.shape[-1] != 3:
         raise ValueError('colors must have shape (..., 3)')
     shape = colors.shape[:-1]
     components = [colors]
     valid = np.isfinite(colors).all(axis=-1)
-    if method in ('mlp5', 'mlp8'):
-        coordinates = _feature_array(st, shape, 2, 'st')
-        components.append(coordinates)
-        valid &= np.isfinite(coordinates).all(axis=-1)
-    if method in ('mlp6', 'mlp8'):
-        curvature = _feature_array(curvature_per_mm, shape, 3, 'curvature_per_mm')
-        if curvature_valid_mask is None:
-            raise ValueError(f'curvature_valid_mask is required for {method}')
-        curvature_valid = np.asarray(curvature_valid_mask, dtype=bool)
-        if curvature_valid.shape != shape:
-            raise ValueError('curvature_valid_mask shape mismatch')
-        components.append(curvature)
-        valid &= curvature_valid & np.isfinite(curvature).all(axis=-1)
+    coordinates = _feature_array(st, shape, 2, 'st')
+    components.append(coordinates)
+    valid &= np.isfinite(coordinates).all(axis=-1)
+    curvature = _feature_array(curvature_per_mm, shape, 3, 'curvature_per_mm')
+    if curvature_valid_mask is None:
+        raise ValueError('curvature_valid_mask is required for mlp8')
+    curvature_valid = np.asarray(curvature_valid_mask, dtype=bool)
+    if curvature_valid.shape != shape:
+        raise ValueError('curvature_valid_mask shape mismatch')
+    components.append(curvature)
+    valid &= curvature_valid & np.isfinite(curvature).all(axis=-1)
     features = np.concatenate(components, axis=-1)
     return np.where(valid[..., None], features, 0), valid
 
@@ -100,8 +96,8 @@ class MLPCalibration:
     training_info: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if self.method not in FEATURE_ORDERS:
-            raise ValueError(f'Unknown MLP method: {self.method}')
+        if self.method != 'mlp8':
+            raise ValueError(f'Unsupported MLP method: {self.method!r}; only mlp8 is supported')
         dimension = len(FEATURE_ORDERS[self.method])
         weights = tuple(np.asarray(w, np.float32) for w in self.weights)
         biases = tuple(np.asarray(b, np.float32) for b in self.biases)
@@ -203,8 +199,8 @@ class MLPCalibration:
             ) or not bool(data['anchor_zero']):
                 raise ValueError('Unsupported MLP model declaration')
             method = str(data['method'])
-            if method not in FEATURE_ORDERS or tuple(data['feature_order'].tolist()) != FEATURE_ORDERS[method]:
-                raise ValueError('MLP feature order does not match its method')
+            if method != 'mlp8' or tuple(data['feature_order'].tolist()) != FEATURE_ORDERS[method]:
+                raise ValueError('MLP feature order does not match mlp8')
             hidden = np.asarray((32, 32, 32)) if version == 1 else data['hidden_widths']
             if hidden.ndim != 1 or not len(hidden) or hidden.dtype.kind not in 'iu' or np.any(hidden < 1):
                 raise ValueError('Invalid MLP hidden widths')
@@ -278,8 +274,6 @@ def predict_mlp(
     if len(indices) == 0:
         return slopes.reshape(*shape, 2), supported.reshape(shape)
     slopes[indices] = prediction
-    in_domain = np.ones(len(indices), dtype=bool)
-    if model.method in ('mlp5', 'mlp8'):
-        in_domain = np.all((source[:, 3:5] >= 0) & (source[:, 3:5] <= 1), axis=1)
+    in_domain = np.all((source[:, 3:5] >= 0) & (source[:, 3:5] <= 1), axis=1)
     supported[indices] = in_domain
     return slopes.reshape(*shape, 2), supported.reshape(shape)

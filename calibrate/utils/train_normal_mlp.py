@@ -6,7 +6,7 @@ from typing import Any
 
 import numpy as np
 
-from utils.normal_mlp import FEATURE_ORDERS, MLPCalibration, assemble_normal_features
+from utils.normal_mlp import MLPCalibration, assemble_normal_features
 
 
 DEFAULT_OPTIONS: dict[str, Any] = {
@@ -45,17 +45,15 @@ def _options(options: dict[str, Any] | None) -> dict[str, Any]:
     return result
 
 
-def _normalization(features: np.ndarray, method: str) -> tuple[np.ndarray, np.ndarray]:
+def _normalization(features: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     mean = np.zeros(features.shape[1], np.float32)
     scale = np.ones(features.shape[1], np.float32)
     mean[:3] = np.mean(features[:, :3], axis=0, dtype=np.float64)
     scale[:3] = np.maximum(np.std(features[:, :3], axis=0, dtype=np.float64), 1e-6)
-    if method in ('mlp5', 'mlp8'):
-        mean[3:5] = 0.5
-        scale[3:5] = 0.5
-    if method in ('mlp6', 'mlp8'):
-        mean[-3:] = np.mean(features[:, -3:], axis=0, dtype=np.float64)
-        scale[-3:] = np.maximum(np.std(features[:, -3:], axis=0, dtype=np.float64), 1e-6)
+    mean[3:5] = 0.5
+    scale[3:5] = 0.5
+    mean[-3:] = np.mean(features[:, -3:], axis=0, dtype=np.float64)
+    scale[-3:] = np.maximum(np.std(features[:, -3:], axis=0, dtype=np.float64), 1e-6)
     return mean, scale
 
 
@@ -208,8 +206,8 @@ def train_normal_mlp(
     configured number of epochs. The caller must keep its external test images
     out of these arrays. Invalid feature/label points are excluded and counted.
     """
-    if method not in FEATURE_ORDERS:
-        raise ValueError(f'Unknown MLP method: {method}')
+    if method != 'mlp8':
+        raise ValueError(f'Unsupported MLP method: {method!r}; only mlp8 is supported')
     if not isinstance(select_epoch, bool):
         raise ValueError('select_epoch must be a bool')
     settings = _options(options)
@@ -227,8 +225,7 @@ def train_normal_mlp(
         raise ValueError('image_index must contain integer or string image identifiers')
     if groups.dtype.kind == 'S':
         groups = groups.astype('U')
-    if method in ('mlp5', 'mlp8'):
-        valid &= np.all((features[:, 3:5] >= 0) & (features[:, 3:5] <= 1), axis=1)
+    valid &= np.all((features[:, 3:5] >= 0) & (features[:, 3:5] <= 1), axis=1)
     valid &= np.isfinite(targets).all(axis=1)
     excluded = int(np.count_nonzero(~valid))
     features, targets, groups = features[valid], targets[valid], groups[valid]
@@ -247,7 +244,7 @@ def train_normal_mlp(
         development_ids = shuffled[:development_count]
         development_mask = np.isin(groups, development_ids)
         inner_train = ~development_mask
-        inner_mean, inner_scale = _normalization(features[inner_train], method)
+        inner_mean, inner_scale = _normalization(features[inner_train])
         normalized = (features - inner_mean) / inner_scale
         zero_rgb = -inner_mean[:3] / inner_scale[:3]
         _, development_history, best_epoch = _fit(
@@ -259,7 +256,7 @@ def train_normal_mlp(
     else:
         best_epoch = settings['epochs']
 
-    mean, scale = _normalization(features, method)
+    mean, scale = _normalization(features)
     normalized = (features - mean) / scale
     zero_rgb = -mean[:3] / scale[:3]
     params, refit_history, _ = _fit(

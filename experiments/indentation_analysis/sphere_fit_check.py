@@ -100,7 +100,7 @@ def main(argv=None) -> int:
     if output.suffix.lower() != '.png':
         parser.error('--output 需要 PNG 文件路径')
     reports = sorted(batch.glob('*_analysis/analysis.json'),
-                     key=lambda path: (path.parent.name != 'table_analysis', path.parent.name))
+                     key=lambda path: path.parent.name)
     if not reports:
         parser.error(f'{batch}: 需要各方法的 *_analysis/analysis.json 和 fit_selection.npz')
     try:

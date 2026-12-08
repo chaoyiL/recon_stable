@@ -1,4 +1,4 @@
-"""单张图片的 marker 整体拟合、参考颜色配对和局部重建。"""
+"""单张图片的 marker 整体拟合、BackgroundMLP 背景预测和局部重建。"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -6,7 +6,6 @@ from pathlib import Path
 
 import numpy as np
 
-from utils.color_difference import CAMERA_RGB_TRANSFER_FUNCTION
 from utils.image_io import validate_linear_rgb
 from reconstruction.local_recon import (
     LocalReconstructionResult,
@@ -22,7 +21,6 @@ from reconstruction.surface_reconstruction.tracking import match_still_markers_f
 from utils.calibration_store import resolve_artifacts
 from utils.config import get_curvature_smoothing_half_width_mm, load_config, load_contact_surface_offset_mm
 from utils.normal_models import load_normal_model
-from utils.normal_mapping import NormalCalibration
 from utils.normal_mlp import MLPCalibration
 from utils.reconstruction_interface import MaterialCoordinateMap
 from utils.surface_coordinates import (
@@ -161,36 +159,6 @@ def sample_material_map(
                                  COORDINATE_KIND, grid.chart_id)
 
 
-def make_reconstruction_input(
-    current_map: MaterialCoordinateMap, reference_map: MaterialCoordinateMap,
-    image: np.ndarray, reference_image: np.ndarray,
-    surface_mask: np.ndarray, reference_mask: np.ndarray,
-    marker_mask: np.ndarray, reference_marker_mask: np.ndarray,
-    contact_offset_mm: float,
-) -> dict[str, np.ndarray | str | float]:
-    """Assemble paired image maps and contact-surface metadata for the local solver."""
-    if (current_map.chart_id != reference_map.chart_id
-            or current_map.coordinate_kind != reference_map.coordinate_kind):
-        raise ValueError('Reference/current material-grid identities differ')
-    image = validate_linear_rgb(image)
-    reference_image = validate_linear_rgb(reference_image)
-    return dict(
-        xyz=current_map.xyz, uv=current_map.uv,
-        material_coordinates=current_map.coordinates, st=current_map.st,
-        valid_mask=current_map.valid_mask, geometry_valid_mask=current_map.valid_mask,
-        geometry_stage='final', observed_linear_rgb=image,
-        reference_linear_rgb=reference_image,
-        reference_uv=reference_map.uv, reference_material_coordinates=reference_map.coordinates,
-        reference_st=reference_map.st,
-        surface_mask=surface_mask, reference_surface_mask=reference_mask,
-        marker_image_mask=marker_mask, reference_marker_image_mask=reference_marker_mask,
-        photometric_valid_mask=current_map.valid_mask & reference_map.valid_mask,
-        coordinate_kind=COORDINATE_KIND, coordinate_chart_id=current_map.chart_id, domain_kind=DOMAIN_KIND,
-        frame_convention=FRAME_CONVENTION, residual_domain='material_grid', color_space='linear_rgb',
-        rgb_transfer_function=CAMERA_RGB_TRANSFER_FUNCTION,
-        contact_offset_mm=float(contact_offset_mm))
-
-
 def _fit_frame(session, image, label, *, frame_cache=None):
     fitted = session.process(image) if frame_cache is None else session.process(image, frame_cache=frame_cache)
     if (fitted['coefficients'] is None or fitted['inner_region'] is None
@@ -199,10 +167,9 @@ def _fit_frame(session, image, label, *, frame_cache=None):
     return fitted
 
 
-def _fit_current_frame(session, image, reference_fit, *, learned_background: bool, frame_cache=None):
+def _fit_current_frame(session, image, reference_fit, *, frame_cache=None):
+    """Fit the current frame with static marker matching for a learned background."""
     session.model.reset()
-    if not learned_background:
-        return _fit_frame(session, image, '当前图', frame_cache=frame_cache)
     if frame_cache is None:
         frame_cache = MarkerFrameCache.from_linear_rgb(image)
     elif frame_cache.gray.shape != validate_linear_rgb(image).shape[:2]:
@@ -242,7 +209,7 @@ class _ImageReconstructionInputs:
     grid_path: Path
     output_path: Path
     settings: LocalReconstructionSettings
-    calibration: NormalCalibration | MLPCalibration
+    calibration: MLPCalibration
     match_aspect: bool
     curvature_smoothing_half_width_mm: float
     calibration_offset_mm: float
@@ -300,6 +267,10 @@ def _resolve_image_inputs(
     if output_path.resolve() == settings.calibration_file.resolve():
         raise ValueError('重建输出不能覆盖法向模型')
     calibration = load_normal_model(settings.calibration_file)
+    if calibration.method != 'mlp8':
+        raise ValueError(f'Unsupported normal model method: {calibration.method!r}; only mlp8 is supported')
+    if 'background_model' not in calibration.metadata:
+        raise ValueError('所选 mlp8 模型缺少 background_model；请用 optical-train 重新生成配对模型')
     if calibration.metadata.get('domain_kind') != DOMAIN_KIND:
         raise ValueError('Normal model predates black-frame domains; rerun prepare, samples and fit')
     calibrated_reference = calibration.metadata.get('reference_image')

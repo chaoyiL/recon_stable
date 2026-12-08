@@ -244,7 +244,7 @@ class PreciseGeometryBuilder:
             raise ValueError('球半径必须是有限正数，单位 mm')
         self.settings = replace(parse_settings(self.config_path), work_dir=work,
                                 reference_image=reference, sphere_radius_mm=radius,
-                                single_frame_markers=True, method='mlp8', export_output=False)
+                                single_frame_markers=True, method='mlp8')
         self.settings.require_sphere()
         work.mkdir(parents=True, exist_ok=True)
         if anchor_path is None:

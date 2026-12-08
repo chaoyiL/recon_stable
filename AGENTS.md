@@ -7,12 +7,12 @@
 本项目使用 marker 重建胶皮整体曲面，再通过色差与局部法向的关系重建局部形变。
 
 - `reconstruction/surface_reconstruction/`：marker 检测、跟踪与整体曲面拟合。
-- `calibrate/`：相机和法向标定、标定流程编排。
+- `calibrate/`：相机标定、接触标注和共享的帧几何准备；法向模型训练统一在 `optical_learning/`。
 - `utils/`：可复用的数据接口、几何和数值工具。
 - `reconstruction/`：整体重建、独立局部重建和单图流程；`reconstruction/recon.py` 为统一入口，命令为 `uv run recon`，`viewer.py` 提供结果预览。
-- `docs/`：结构说明与实施计划。当前标定计划为 `docs/cali_norm_plan.md`。
+- `docs/`：结构说明与实施计划。当前结构与总览见 `docs/structure.md`、`docs/仓库说明.md`。
 
-`physical_model/` 和 `sim2real_trial/` 已于 2026-11-06 标记为暂时废弃的本地旧代码，整目录忽略，不再纳入 Git 跟踪、项目打包或 CLI 入口。当前开发以以上标定与重建主链路为准。
+`physical_model/` 和 `sim2real_trial/` 已于 2026-11-06 标记为暂时废弃的本地旧代码，整目录忽略，不再纳入 Git 跟踪、项目打包或 CLI 入口。当前运行时只支持 `BackgroundMLP + MLP8`，法向训练入口为 `optical-train`；`calibrate-norm`、离散 table LUT、固定参考背景和 CPU SciPy 局部求解已删除。
 
 依赖和 CLI 入口以 `pyproject.toml` 为准，运行命令优先使用 `uv run`。文档中的待实施设计不代表现有代码已经支持，修改前需核对实际实现。
 

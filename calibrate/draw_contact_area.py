@@ -119,7 +119,6 @@ def main() -> None:
             lut_dir=lut_workspace,
             method='mlp8',
             single_frame_markers=True,
-            export_output=False,
         )
         settings.require_sphere()
         if args.images or args.geometry_image or not manifest_path.is_file():

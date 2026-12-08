@@ -168,7 +168,7 @@ def geometry_settings(
 
 
 def review_settings(config: Path, geometry: Path) -> CalibrationSettings:
-    settings = replace(parse_settings(config), work_dir=geometry, method='mlp8', export_output=False)
+    settings = replace(parse_settings(config), work_dir=geometry, method='mlp8')
     settings.require_sphere()
     return settings
 

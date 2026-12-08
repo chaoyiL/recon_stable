@@ -185,7 +185,7 @@ def _prepare_session_frames(
     for sample in samples:
         img_path = session / sample.image_name
         img = load_linear_image(img_path)
-        fit = _fit_current_frame(session_obj, img, ref_fit, learned_background=True)
+        fit = _fit_current_frame(session_obj, img, ref_fit)
         ext = extend_surface(BicubicSurfaceAdapter(session_obj.model, fit['coefficients']), grid.parameter_bounds)
         surf7 = OffsetSurface(ext, offset_mm)
         cur_mask = fit['inner_region'].mask

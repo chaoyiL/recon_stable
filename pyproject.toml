@@ -29,7 +29,6 @@ packages = [
     "reconstruction.surface_reconstruction",
     "hardware",
     "experiments",
-    "experiments.lut_quality",
     "experiments.rgb2normal",
     "experiments.indentation_analysis",
     "experiments.trajectory",
@@ -48,8 +47,6 @@ capture = "capture:main"
 calibrate-camera = "calibrate.calibrate_camera:main"
 calibrate-stereo = "calibrate.calibrate_stereo:main"
 get-surface = "reconstruction.get_surface:main"
-calibrate-norm = "calibrate.calibrate_norm:main"
 draw-contact-area = "calibrate.draw_contact_area:main"
 optical-train = "optical_learning.train:main"
 recon = "reconstruction.recon:main"
-lut-quality = "experiments.lut_quality.runner:main"

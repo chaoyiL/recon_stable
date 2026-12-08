@@ -14,12 +14,12 @@ import numpy as np
 from utils.config import load_config
 
 
-METHODS = ('table', 'mlp3', 'mlp5', 'mlp6', 'mlp8')
+METHODS = ('mlp8',)
 
 
 def validate_method(method: str) -> str:
     if method not in METHODS:
-        raise ValueError(f'normal_calibration.method must be one of {METHODS}; got {method!r}')
+        raise ValueError(f'normal_calibration.method must be {METHODS[0]!r}; got {method!r}')
     return method
 
 
@@ -27,7 +27,7 @@ def selected_method(config: Mapping) -> str:
     raw = config.get('normal_calibration') or {}
     if not isinstance(raw, Mapping):
         raise ValueError('normal_calibration must be a mapping')
-    return validate_method(raw.get('method', 'table'))
+    return validate_method(raw.get('method', 'mlp8'))
 
 
 def _path(value, base: Path) -> Path:
@@ -117,7 +117,7 @@ def activate_run(run: CalibrationRun) -> Path:
     metadata = _metadata(run.model_file)
     if metadata.get('validation_status') != 'passed':
         raise ValueError('Selected model must declare passed validation')
-    actual_method = metadata.get('method', metadata.get('fit_method', 'table'))
+    actual_method = metadata.get('method', metadata.get('fit_method', 'mlp8'))
     if actual_method != run.method:
         raise ValueError('Calibration method differs from its storage directory')
     grid = None
@@ -178,7 +178,7 @@ def resolve_artifacts(
         method_root = lut_directory(source, config)/method
         pointer_file = method_root/'current.json'
         if not pointer_file.is_file():
-            raise ValueError(f'No validated {method} model in {method_root}; run calibrate-norm --stage fit')
+            raise ValueError(f'No validated {method} model in {method_root}; run optical-train')
         pointer = json.loads(pointer_file.read_text(encoding='utf-8'))
         if (pointer.get('format_version') != 1 or pointer.get('method') != method
                 or pointer.get('validation_status') != 'passed'):
@@ -193,10 +193,10 @@ def resolve_artifacts(
         raise FileNotFoundError(f'Selected calibration does not exist: {model}')
     if registry_selected:
         metadata = _metadata(model)
-        if metadata.get('method', 'table') != method or metadata.get('validation_status') != 'passed':
+        if metadata.get('method', 'mlp8') != method or metadata.get('validation_status') != 'passed':
             raise ValueError('Selected calibration differs from its validated method registry')
     if model_override is not None:
-        method = validate_method(_metadata(model).get('method', 'table'))
+        method = validate_method(_metadata(model).get('method', 'mlp8'))
     if grid is not None and not grid.is_file():
         raise FileNotFoundError(f'Selected material grid does not exist: {grid}')
     return CalibrationArtifacts(model, grid, directory, method)

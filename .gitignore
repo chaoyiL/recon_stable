@@ -15,9 +15,8 @@ tests/
 assets/
 accurate_models/
 
-# 所有版本的离散 LUT、神经标定模型及配套网格
+# 所有版本的 mlp8 模型及配套网格
 /lut/
-/lut_stable/
 
 # 运行时生成的标定输出
 camera_calibration.yaml

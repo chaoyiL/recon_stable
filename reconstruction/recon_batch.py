@@ -5,32 +5,29 @@ from pathlib import Path
 
 from reconstruction.local_recon import LocalReconstructionResult, save_reconstruction_result
 from reconstruction.pipeline import reconstruct_image
-from utils.calibration_store import METHODS, CalibrationArtifacts, lut_directory, resolve_artifacts
+from utils.calibration_store import CalibrationArtifacts, lut_directory, resolve_artifacts
 from utils.config import load_config
 from utils.normal_models import load_normal_model
 
 
 def load_batch_calibrations(config_path: Path) -> dict[str, CalibrationArtifacts]:
-    """Select the newest saved model/grid bundle per method, including candidates."""
+    """Select the newest saved mlp8 model/grid bundle, including candidates."""
+    method = 'mlp8'
     root = lut_directory(config_path)
-    calibrations = {}
-    for method in METHODS:
-        paths = sorted((root / method).glob('*/normal_lut.npz'), reverse=True)
-        model_path = next((path for path in paths
-                           if (path.parent / 'lut_material_grid.npz').is_file()), None)
-        if model_path is None:
-            raise FileNotFoundError(f'{method} 需要完整的模型和材料网格：{root / method}')
-        artifacts = resolve_artifacts(config_path, model_override=model_path)
-        if artifacts.method != method:
-            raise ValueError(f'{method} 版本目录中的模型声明为 {artifacts.method}：{model_path}')
-        model = load_normal_model(artifacts.model_file)
-        actual_method = getattr(model, 'method', 'table')
-        if actual_method != method:
-            raise ValueError(f'{method} 版本目录中的模型类型为 {actual_method}：{model_path}')
-        status = model.metadata.get('validation_status', 'unknown')
-        print(f'{method}: {model_path.parent.name}，validation_status={status}', flush=True)
-        calibrations[method] = artifacts
-    return calibrations
+    paths = sorted((root / method).glob('*/normal_lut.npz'), reverse=True)
+    model_path = next((path for path in paths
+                       if (path.parent / 'lut_material_grid.npz').is_file()), None)
+    if model_path is None:
+        raise FileNotFoundError(f'{method} 需要完整的模型和材料网格：{root / method}')
+    artifacts = resolve_artifacts(config_path, model_override=model_path)
+    if artifacts.method != method:
+        raise ValueError(f'{method} 版本目录中的模型声明为 {artifacts.method}：{model_path}')
+    model = load_normal_model(artifacts.model_file)
+    if model.method != method:
+        raise ValueError(f'{method} 版本目录中的模型类型为 {model.method}：{model_path}')
+    status = model.metadata.get('validation_status', 'unknown')
+    print(f'{method}: {model_path.parent.name}，validation_status={status}', flush=True)
+    return {method: artifacts}
 
 
 def _reference_path(config_path: Path, raw: dict, reference_image: str | Path | None) -> Path:

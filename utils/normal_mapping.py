@@ -1,4 +1,9 @@
-"""Signed RGB residual LUT data, robust construction and raw interpolation."""
+"""Legacy table-LUT helpers kept only for the archived physical-model routes.
+
+The active reconstruction and training paths use mlp8 through utils.normal_mlp
+and optical_learning. Do not add new imports of this module outside the
+deprecated physical_model/ and sim2real_trial/ trees.
+"""
 from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -111,7 +116,7 @@ class NormalCalibration:
                 raise ValueError(f"不支持的法向标定模型版本: {version}")
             if "color_residual_mode" not in data \
                     or str(data["color_residual_mode"])!="signed":
-                raise ValueError("法向 LUT 缺少有符号色差语义；请重新运行 calibrate-norm")
+                raise ValueError("法向 LUT 缺少有符号色差语义；请改用 optical-train 生成 mlp8 模型")
             metadata = json.loads(str(data["metadata"])) if "metadata" in data else {}
             return cls(
                 metadata=metadata,

@@ -92,10 +92,9 @@ material_coordinates:
 
 # 图片模式读取线性 NPZ；历史相机 PNG 仅在统一读取入口解码。
 normal_calibration:
-  # 同时决定生成方法和重建读取的方法：table / mlp3 / mlp5 / mlp6 / mlp8。
-  # mlp3: ΔRGB；mlp5: ΔRGB + st；mlp6: ΔRGB + 曲率；mlp8: ΔRGB + st + 曲率。
-  # 曲率分量为整体基准面局部切基下的 k11、k12、k22，单位 mm⁻¹。
-  method: table
+  # 运行时只支持 mlp8：ΔRGB + st + 曲率。曲率分量为整体基准面局部切基下的
+  # k11、k12、k22，单位 mm⁻¹；模型必须由 optical-train 生成并带 background_model。
+  method: mlp8
   lut_dir: lut
   input_mode: images
   images: ["assets/cali_norm_pics/*.npz"]
@@ -118,8 +117,6 @@ normal_calibration:
   contact_core_radius_fraction: 0.65
   work_dir: assets/normal_calibration/black_frame
   input_file: assets/normal_calibration/black_frame/normal_samples.npz
-  lut_size: 64
-  maximum_rms_angle_degrees: 5.0
   mlp:
     seed: 42
     epochs: 200

@@ -1,6 +1,6 @@
 """曲率感知的视触觉局部形变重建。
 
-在冻结参考弧长网格上求解位移；原图颜色按两侧各自 UV 采样后相减。
+在冻结参考弧长网格上求解位移。输入色差由 BackgroundMLP 预测背景后得到，
 几何未知量覆盖 marker 位置，光度方程仅覆盖有效颜色。
 """
 from __future__ import annotations
@@ -10,20 +10,10 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from utils.color_difference import (
-    CAMERA_RGB_TRANSFER_FUNCTION,
-    RGB_RESIDUAL_ALIGNMENT_KEY,
-    require_camera_rgb_transfer,
-    residual_alignment,
-    signed_color_difference,
-)
+from utils.color_difference import RGB_RESIDUAL_ALIGNMENT_KEY, residual_alignment
 from utils.calibration_store import resolve_artifacts
 from utils.config import load_config
-from utils.color_protection import resolve_zero_color_radii, signed_color_protection_factors
-from utils.image_io import cached_linear_rgb
-
-
-from utils.normal_models import predict_normal_model
+from utils.color_protection import resolve_zero_color_radii
 from utils.surface_curvature import SurfaceCurvature
 from utils.surface_domain import DOMAIN_KIND
 
@@ -401,7 +391,7 @@ def load_local_reconstruction_settings(
         name="input_file")
     if input_file is None:
         raise ValueError(
-            "local-recon 必须用 --input 指定 NPZ；单张图片重建请使用 recon --image")
+            "离线局部重建必须提供 input_override NPZ；单张图片重建请使用 recon --image")
     calibration_file=resolve_artifacts(source, model_override=calibration_override).model_file
     output_file=_optional_configured_path(
         output_override,raw.get("output_file"),config_base=source.parent,
@@ -459,98 +449,6 @@ def sample_full_resolution_residual(
     from utils.surface_sampling import sample_linear_rgb_to_surface
     sampled=sample_linear_rgb_to_surface(residual_linear_rgb,uv,valid_image)
     return sampled.values,sampled.valid
-
-
-@dataclass(frozen=True)
-class _SlopeEvidence:
-    slopes: np.ndarray
-    variance: np.ndarray | None
-    confidence: np.ndarray | None
-    model_valid: np.ndarray
-    prior_valid: np.ndarray
-    equation_valid: np.ndarray
-
-
-def _lookup_slope_evidence(
-    color_residual: np.ndarray,
-    calibration,
-    valid_mask: np.ndarray | None = None,
-    *,
-    st: np.ndarray | None = None,
-    curvature_per_mm: np.ndarray | None = None,
-    curvature_valid_mask: np.ndarray | None = None,
-    zero_color_inner_radius: float = 0.,
-    zero_color_outer_radius: float = 0.,
-    zero_color_negative_inner_radius: float | None = None,
-    zero_color_negative_outer_radius: float | None = None,
-    trusted_no_contact_mask: np.ndarray | None = None,
-    trusted_no_contact_confidence: float = 1.,
-) -> _SlopeEvidence:
-    """Combine model support with independent zero-color and no-contact priors."""
-    colors=np.asarray(color_residual,np.float32)
-    if colors.ndim<1 or colors.shape[-1]!=3:
-        raise ValueError("color_residual 最后一维必须是 RGB")
-    radii=resolve_zero_color_radii(zero_color_inner_radius, zero_color_outer_radius,
-                                    zero_color_negative_inner_radius, zero_color_negative_outer_radius)
-    if not np.isfinite(trusted_no_contact_confidence) \
-            or not 0<trusted_no_contact_confidence<=1:
-        raise ValueError('trusted_no_contact_confidence must be in (0, 1]')
-    valid=np.all(np.isfinite(colors),axis=-1)
-    if valid_mask is not None:
-        supplied=np.asarray(valid_mask,dtype=np.bool_)
-        if supplied.shape!=colors.shape[:-1]:
-            raise ValueError("valid_mask 尺寸与颜色残差不一致")
-        valid &= supplied
-    if trusted_no_contact_mask is None:
-        trusted=np.zeros(colors.shape[:-1],np.bool_)
-    else:
-        trusted=np.asarray(trusted_no_contact_mask,np.bool_)
-        if trusted.shape!=colors.shape[:-1]:
-            raise ValueError("trusted_no_contact_mask 尺寸与颜色残差不一致")
-        trusted &= valid
-    prediction=predict_normal_model(colors,calibration,valid,st=st,
-                                    curvature_per_mm=curvature_per_mm,
-                                    curvature_valid_mask=curvature_valid_mask)
-    model_valid=valid & prediction.supported_mask
-    attenuation,zero_slope=signed_color_protection_factors(colors, *radii)
-    prior_valid=valid & (zero_slope | trusted)
-    equation_valid=model_valid | prior_valid
-    slopes=np.where(model_valid[...,None],prediction.slopes*attenuation[...,None],0)
-    slopes=np.where(prior_valid[...,None],0,slopes).astype(np.float32)
-    variance = (None if prediction.variance is None else
-                np.where(model_valid,prediction.variance,0).astype(np.float32))
-    confidence = prediction.confidence
-    if confidence is not None:
-        confidence=np.where(valid & zero_slope,1.,confidence)
-        confidence=np.where(trusted,np.maximum(confidence,trusted_no_contact_confidence),confidence)
-        confidence=np.where(equation_valid,confidence,0).astype(np.float32)
-    return _SlopeEvidence(slopes,variance,confidence,model_valid,prior_valid,equation_valid)
-
-
-def lookup_slopes(
-    color_residual: np.ndarray,
-    calibration,
-    valid_mask: np.ndarray | None = None,
-    *,
-    st: np.ndarray | None = None,
-    curvature_per_mm: np.ndarray | None = None,
-    curvature_valid_mask: np.ndarray | None = None,
-    zero_color_inner_radius: float = 0.,
-    zero_color_outer_radius: float = 0.,
-    zero_color_negative_inner_radius: float | None = None,
-    zero_color_negative_outer_radius: float | None = None,
-    trusted_no_contact_mask: np.ndarray | None = None,
-    trusted_no_contact_confidence: float = 1.,
-) -> tuple[np.ndarray,np.ndarray | None,np.ndarray | None]:
-    """Predict slopes and apply zero-color and trusted no-contact protection."""
-    evidence = _lookup_slope_evidence(color_residual, calibration, valid_mask, st=st,
-        curvature_per_mm=curvature_per_mm, curvature_valid_mask=curvature_valid_mask,
-        zero_color_inner_radius=zero_color_inner_radius, zero_color_outer_radius=zero_color_outer_radius,
-        zero_color_negative_inner_radius=zero_color_negative_inner_radius,
-        zero_color_negative_outer_radius=zero_color_negative_outer_radius,
-        trusted_no_contact_mask=trusted_no_contact_mask,
-        trusted_no_contact_confidence=trusted_no_contact_confidence)
-    return evidence.slopes, evidence.variance, evidence.confidence
 
 
 def reconstruct_local_surface(
@@ -618,13 +516,14 @@ def reconstruct_local_surface(
         raise ValueError("screened_poisson_lambda_per_mm2 必须为非负有限数")
     if not np.isfinite(trusted_no_contact_confidence) or not 0 < trusted_no_contact_confidence <= 1:
         raise ValueError('trusted_no_contact_confidence must be in (0, 1]')
+    if 'background_model' not in calibration.metadata:
+        raise ValueError('mlp8 calibration is missing background_model; rerun optical-train')
     method, parameters = normal_model_parameters(calibration)
-    if method in ('mlp5', 'mlp8'):
-        if st is None or np.shape(st) != (*valid.shape, 2):
-            raise ValueError(f'{method} requires st with shape {(*valid.shape, 2)}')
-        st = np.asarray(st, np.float32)
-    else:
-        st = None
+    if method != 'mlp8':
+        raise ValueError(f'Unsupported normal model method: {method!r}; only mlp8 is supported')
+    if st is None or np.shape(st) != (*valid.shape, 2):
+        raise ValueError(f'mlp8 requires st with shape {(*valid.shape, 2)}')
+    st = np.asarray(st, np.float32)
     radii = resolve_zero_color_radii(
         zero_color_inner_radius, zero_color_outer_radius,
         zero_color_negative_inner_radius, zero_color_negative_outer_radius)
@@ -632,7 +531,7 @@ def reconstruct_local_surface(
     with enable_x64(), jax.default_matmul_precision('highest'):
         arrays = jax.device_put((points, valid, colors, photo, st, trusted_no_contact, parameters), device)
         fields = jax.device_get(reconstruct_residual_grid_jax(
-            *arrays, method=method, radii=radii, trusted_confidence=trusted_no_contact_confidence,
+            *arrays, radii=radii,
             no_contact_lambda=displacement_zero_lambda_per_mm2, screened_lambda=screened_poisson_lambda_per_mm2,
             atol=lsmr_atol, btol=lsmr_btol, max_iterations=lsmr_max_iterations, linear_solver=linear_solver))
     return LocalReconstructionResult.from_device_fields(fields)
@@ -647,7 +546,6 @@ def _load_reconstruction_input(path: Path, expected_metadata=None):
 def load_reconstruction_arrays(data, expected_metadata=None, *, include_st=False):
     """Read an array mapping using the same contract as an offline recon input."""
     import json
-    from utils.surface_sampling import sample_linear_rgb_to_surface
     from utils.surface_coordinates import COORDINATE_KIND, FRAME_CONVENTION
     metadata=json.loads(str(data['metadata'])) if 'metadata' in data else {}
     if RGB_RESIDUAL_ALIGNMENT_KEY in data:
@@ -694,86 +592,20 @@ def load_reconstruction_arrays(data, expected_metadata=None, *, include_st=False
             geometry &= mask
     if 'geometry_stage' in data and str(data['geometry_stage'])!='final':
         raise ValueError('Preview geometry cannot be used for local reconstruction')
-    if new_path and ('color_residual_grid' in data or 'observed_color_grid' in data) and 'photometric_valid_mask' not in data:
+    if 'color_residual_grid' not in data:
+        raise ValueError('局部重建输入必须是 material-grid color_residual_grid，且先由配对的 BackgroundMLP 预测背景')
+    colors = np.asarray(data['color_residual_grid'], np.float32)
+    photo = np.isfinite(colors).all(axis=-1)
+    if 'photometric_valid_mask' not in data:
         raise ValueError('Material-grid colors require photometric_valid_mask')
-    if expected_metadata is not None and 'background_model' in expected_metadata and 'color_residual_grid' not in data:
-        raise ValueError('A learned-background LUT requires a material-grid residual from its paired Background')
-    if 'color_residual_grid' in data:
-        colors=np.asarray(data['color_residual_grid'],np.float32)
-        photo=np.isfinite(colors).all(axis=-1)
-    elif 'observed_color_grid' in data and 'reference_color_grid' in data:
-        colors,photo=signed_color_difference(data['observed_color_grid'],data['reference_color_grid'])
-    elif 'residual_linear_rgb' in data:
-        if new_path:
-            raise ValueError('Precomputed residuals for reference_arclength must be material-grid color_residual_grid')
-        sampled=sample_linear_rgb_to_surface(data['residual_linear_rgb'],data['uv'],
-                    data['residual_valid'] if 'residual_valid' in data else None)
-        colors,photo=sampled.values,sampled.valid
-    else:
-        if 'uv' not in data:
-            raise ValueError('Image colors require current uv')
-        if new_path:
-            if 'reference_uv' not in data or 'reference_st' not in data or 'st' not in data:
-                raise ValueError('Independent reference sampling requires reference_uv, reference_st and st')
-            native_key='material_coordinates' if 'material_coordinates' in data else 'coordinates'
-            reference_key='reference_material_coordinates' if 'reference_material_coordinates' in data else 'reference_coordinates'
-            if (native_key not in data or reference_key not in data
-                    or data[native_key].shape!=data[reference_key].shape
-                    or not np.allclose(data[native_key],data[reference_key],rtol=0,atol=1e-6)
-                    or data['st'].shape!=data['reference_st'].shape
-                    or not np.allclose(data['st'],data['reference_st'],rtol=0,atol=1e-7)):
-                raise ValueError('Reference/current material identities differ')
-        ref_uv=data['reference_uv'] if 'reference_uv' in data else data['uv']
-
-        def source_valid(prefix, image):
-            valid=np.isfinite(image).all(axis=-1)
-            def mask_field(key):
-                mask=np.asarray(data[key],bool)
-                if mask.shape!=valid.shape:
-                    raise ValueError(f'{key} shape differs from source image')
-                return mask
-            # Explicit source masks can be provided for already-linear images.
-            source_key=prefix+'source_valid_mask'
-            surface_key='surface_mask' if prefix=='observed_' else 'reference_surface_mask'
-            marker_key='marker_image_mask' if prefix=='observed_' else 'reference_marker_image_mask'
-            if source_key in data:
-                valid &= mask_field(source_key)
-            elif new_path:
-                if surface_key not in data or marker_key not in data:
-                    raise ValueError(f'Image sampling requires {surface_key} and {marker_key}')
-                valid &= mask_field(surface_key) & ~mask_field(marker_key)
-            valid &= np.all(image<1,axis=-1)
-            if prefix=='observed_' and 'residual_valid' in data:
-                valid &= mask_field('residual_valid')
-            return valid
-
-        if any(key in data for key in (
-                'observed_linear_rgb', 'reference_linear_rgb',
-                'observed_bgr', 'reference_bgr')):
-            if 'observed_bgr' in data or 'reference_bgr' in data:
-                if transfer is not None:
-                    require_camera_rgb_transfer({'rgb_transfer_function': transfer}, '输入图像')
-                if expected_metadata is not None:
-                    require_camera_rgb_transfer(expected_metadata, 'Normal model')
-                transfer = CAMERA_RGB_TRANSFER_FUNCTION
-            observed = cached_linear_rgb(data, 'observed')
-            reference = cached_linear_rgb(data, 'reference')
-            current_valid=source_valid('observed_',observed)
-            ref_valid=source_valid('reference_',reference)
-        else:
-            raise ValueError('Input needs material-grid colors/residuals or both observed/reference images')
-        current=sample_linear_rgb_to_surface(observed,data['uv'],current_valid)
-        background=sample_linear_rgb_to_surface(reference,ref_uv,ref_valid)
-        colors,photo=signed_color_difference(current.values,background.values,current.valid & background.valid)
+    mask = np.asarray(data['photometric_valid_mask'], bool)
+    if mask.shape != shape:
+        raise ValueError('photometric_valid_mask shape mismatch')
+    photo &= mask
     if expected_metadata is not None and transfer != expected_metadata.get('rgb_transfer_function'):
         raise ValueError('Normal model/input declaration mismatch: rgb_transfer_function')
     if colors.shape!=xyz.shape or photo.shape!=shape:
         raise ValueError('Material-grid colors and geometry shapes differ')
-    if 'photometric_valid_mask' in data:
-        mask=np.asarray(data['photometric_valid_mask'],bool)
-        if mask.shape!=shape:
-            raise ValueError('photometric_valid_mask shape mismatch')
-        photo &= mask
     photo &= geometry
     trusted=np.asarray(data['trusted_no_contact_mask'],bool) if 'trusted_no_contact_mask' in data else None
     if trusted is not None:
@@ -781,7 +613,9 @@ def load_reconstruction_arrays(data, expected_metadata=None, *, include_st=False
             raise ValueError('trusted_no_contact_mask shape mismatch')
         trusted &= photo
     if include_st:
-        st = np.asarray(data['st']) if 'st' in data else None
+        if 'st' not in data:
+            raise ValueError('mlp8 requires st on the reconstruction grid')
+        st = np.asarray(data['st'], np.float32)
         return xyz,colors,geometry,photo,trusted,st
     return xyz,colors,geometry,photo,trusted
 

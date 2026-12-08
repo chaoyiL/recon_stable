@@ -107,8 +107,7 @@ def train(
     lut_dir, background_dir = output / 'lut', output / 'background'
     if lut_dir.exists() or background_dir.exists():
         raise FileExistsError(f'训练输出目录已存在：{output}')
-    settings = replace(settings, method='mlp8', reference_image=anchor.source_image,
-                       export_output=False)
+    settings = replace(settings, method='mlp8', reference_image=anchor.source_image)
     settings.require_sphere()
     lut_dir.mkdir(parents=True, exist_ok=False)
     background_dir.mkdir(parents=True, exist_ok=False)
