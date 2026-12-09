@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
+from optical_learning.background import require_contact_offset
 from utils.image_io import validate_linear_rgb
 from reconstruction.local_recon import (
     LocalReconstructionResult,
@@ -45,23 +46,6 @@ class MaterialSamplingGrid:
     parameter_bounds: tuple[float, float, float, float]
 
 
-def _offset_value(value, label: str) -> float:
-    """Read one finite numeric contact offset from metadata or an NPZ scalar."""
-    array = np.asarray(value)
-    if array.shape != () or array.dtype.kind not in 'fiu':
-        raise ValueError(f'{label} must be a finite scalar in mm')
-    offset = float(array.item())
-    if not np.isfinite(offset):
-        raise ValueError(f'{label} must be a finite scalar in mm')
-    return offset
-
-
-def _require_contact_offset(value, expected: float, label: str) -> None:
-    actual = _offset_value(value, label)
-    if not np.isclose(actual, expected, rtol=0, atol=1e-9):
-        raise ValueError(f'{label} differs from the current contact-surface configuration')
-
-
 def load_sampling_grid(
     path: str | Path, calibration,
     camera: CameraModel, shape: tuple[int, int], *, template_xy_mm: np.ndarray,
@@ -76,8 +60,8 @@ def load_sampling_grid(
     if 'contact_offset_mm' not in metadata:
         raise ValueError('Normal model is missing contact_offset_mm; rerun normal calibration')
     try:
-        _require_contact_offset(metadata['contact_offset_mm'], contact_offset_mm,
-                                'Normal model contact_offset_mm')
+        require_contact_offset(metadata['contact_offset_mm'], contact_offset_mm,
+                               'Normal model contact_offset_mm')
     except ValueError as exc:
         raise ValueError(f'{exc}; rerun normal calibration') from exc
     for key, expected in dict(coordinate_kind=COORDINATE_KIND, domain_kind=DOMAIN_KIND, frame_convention=FRAME_CONVENTION,
@@ -106,8 +90,8 @@ def load_sampling_grid(
                 raise ValueError(f'Normal model/material-grid {key} mismatch')
         if 'contact_offset_mm' not in data:
             raise ValueError('Material grid is missing contact_offset_mm; regenerate it from the calibrated reference')
-        _require_contact_offset(data['contact_offset_mm'], contact_offset_mm,
-                                'Material-grid contact_offset_mm')
+        require_contact_offset(data['contact_offset_mm'], contact_offset_mm,
+                               'Material-grid contact_offset_mm')
         for key, expected in dict(template_xy_mm=template_xy_mm, camera_matrix=camera.matrix,
                                   dist_coeffs=camera.distortion, image_shape=camera.image_shape).items():
             if not np.array_equal(data[key], expected):
@@ -212,7 +196,6 @@ class _ImageReconstructionInputs:
     calibration: MLPCalibration
     match_aspect: bool
     curvature_smoothing_half_width_mm: float
-    calibration_offset_mm: float
     contact_offset_mm: float
 
 
@@ -227,7 +210,6 @@ def _resolve_image_inputs(
     lsmr_atol: float | None = None,
     lsmr_btol: float | None = None,
     lsmr_max_iterations: int | None = None,
-    experimental_contact_offset_mm: float | None = None,
 ) -> _ImageReconstructionInputs:
     config_path = Path(config_path).expanduser().resolve()
     image_path = Path(image_path).expanduser().resolve()
@@ -276,13 +258,13 @@ def _resolve_image_inputs(
     calibrated_reference = calibration.metadata.get('reference_image')
     if calibrated_reference is None or Path(calibrated_reference).expanduser().resolve() != reference_path.resolve():
         raise ValueError('Reconstruction reference differs from the normal model reference; rerun prepare, samples and fit')
-    calibration_offset_mm = load_contact_surface_offset_mm(config_path)
-    contact_offset_mm = (calibration_offset_mm if experimental_contact_offset_mm is None
-                         else _offset_value(experimental_contact_offset_mm, 'Experimental contact offset'))
+    contact_offset_mm = load_contact_surface_offset_mm(config_path)
+    require_contact_offset(calibration.metadata.get('contact_offset_mm'), contact_offset_mm,
+                           'Normal model contact_offset_mm')
     return _ImageReconstructionInputs(
         config_path, image_path, reference_path, grid_path, output_path, settings,
         calibration, match_aspect, curvature_smoothing_half_width_mm,
-        calibration_offset_mm, contact_offset_mm)
+        contact_offset_mm)
 
 
 def _aspect_matched_shape(rows, columns, width, height):
@@ -304,7 +286,6 @@ def reconstruct_image(
     lsmr_atol: float | None = None,
     lsmr_btol: float | None = None,
     lsmr_max_iterations: int | None = None,
-    experimental_contact_offset_mm: float | None = None,
 ) -> tuple[LocalReconstructionResult, Path]:
     """Reconstruct one frame with the GPU session and return its output path."""
     from reconstruction.accelerated import GPUReconstructionSession
@@ -312,7 +293,6 @@ def reconstruct_image(
     inputs = _resolve_image_inputs(
         image_path, config_path, reference_image=reference_image, material_grid_file=material_grid_file,
         calibration_file=calibration_file, output=output, lsmr_atol=lsmr_atol,
-        lsmr_btol=lsmr_btol, lsmr_max_iterations=lsmr_max_iterations,
-        experimental_contact_offset_mm=experimental_contact_offset_mm)
+        lsmr_btol=lsmr_btol, lsmr_max_iterations=lsmr_max_iterations)
     with GPUReconstructionSession(inputs) as session:
         return session.reconstruct(inputs.image_path), inputs.output_path

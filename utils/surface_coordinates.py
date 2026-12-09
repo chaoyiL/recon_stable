@@ -185,9 +185,10 @@ class ArcLengthChart:
             valid[ids[~accepted]] = False
         value, ok, _ = self._evaluate_normalized(xy)
         valid &= ok & (np.max(np.abs(value-safe), axis=1) <= 1e-8)
-        lo = np.array(self.parameter_bounds)[[0, 2]]
-        span = np.array(self.parameter_bounds)[[1, 3]]-lo
-        parameters = lo+xy*span
+        bounds = np.asarray(self.parameter_bounds)
+        lo, hi = bounds[[0, 2]], bounds[[1, 3]]
+        # The normalized solver keeps xy in [0, 1]. Clamp roundoff at the native endpoints.
+        parameters = np.clip(lo + xy * (hi - lo), lo, hi)
         return np.where(valid[:, None], parameters, np.nan).reshape(shape), valid.reshape(shape[:-1])
 
 

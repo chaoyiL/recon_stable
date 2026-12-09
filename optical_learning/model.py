@@ -1,11 +1,13 @@
 """Load a paired background and inverse-slope calibration for linear RGB."""
 
 from dataclasses import dataclass
+import hashlib
+from io import BytesIO
 from pathlib import Path
 
 import numpy as np
 
-from optical_learning.background import BackgroundMLP
+from optical_learning.background import BackgroundMLP, contact_offset_value, require_contact_offset
 from utils.color_difference import residual_alignment
 from utils.normal_mlp import MLPCalibration
 from utils.normal_models import SlopePrediction, predict_normal_model
@@ -15,6 +17,9 @@ from utils.normal_models import SlopePrediction, predict_normal_model
 class OpticalPair:
     background: BackgroundMLP
     lut: MLPCalibration
+    contact_offset_mm: float
+    background_sha256: str
+    _background_is_bound: bool
 
     @classmethod
     def load(cls, directory: str | Path) -> 'OpticalPair':
@@ -32,12 +37,29 @@ class OpticalPair:
         if 'background_model' not in lut.metadata:
             raise ValueError('mlp8 calibration is missing background_model; rerun optical-train')
         background_path = directory / lut.metadata['background_model']
-        with np.load(background_path, allow_pickle=False) as data:
-            if str(data['chart_id']) != lut.metadata['coordinate_chart_id']:
-                raise ValueError('Background and LUT use different material charts')
-            if float(data['curvature_smoothing_half_width_mm']) != lut.metadata['background_curvature_smoothing_half_width_mm']:
-                raise ValueError('Background and LUT declare different background curvature smoothing')
-        return cls(BackgroundMLP.load(background_path), lut)
+        offset = contact_offset_value(lut.metadata.get('contact_offset_mm'), 'Normal model contact_offset_mm')
+        content = background_path.read_bytes()
+        digest = hashlib.sha256(content).hexdigest()
+        background = BackgroundMLP.load(BytesIO(content))
+        if background.chart_id != lut.metadata.get('coordinate_chart_id'):
+            raise ValueError('Background and LUT use different material charts')
+        if background.curvature_smoothing_half_width_mm != lut.metadata.get('background_curvature_smoothing_half_width_mm'):
+            raise ValueError('Background and LUT declare different background curvature smoothing')
+        bound = 'background_sha256' in lut.metadata
+        if bound != (background.contact_offset_mm is not None):
+            raise ValueError('Background and LUT have incomplete offset/hash binding; rerun optical-train')
+        if bound:
+            declared_digest = lut.metadata['background_sha256']
+            if not isinstance(declared_digest, str) or declared_digest != digest:
+                raise ValueError('Background file SHA-256 differs from the LUT binding')
+            require_contact_offset(background.contact_offset_mm, offset, 'Background contact_offset_mm')
+        return cls(background, lut, offset, digest, bound)
+
+    def require_bound_background(self) -> 'OpticalPair':
+        """Require a background file and offset explicitly bound by the LUT."""
+        if not self._background_is_bound:
+            raise ValueError('Legacy background lacks offset/hash binding; migrate or retrain before bundling')
+        return self
 
     def _raw_residual(
         self, context: np.ndarray, observed_rgb: np.ndarray, valid_mask: np.ndarray | None,

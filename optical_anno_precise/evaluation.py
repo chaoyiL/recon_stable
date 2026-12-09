@@ -25,6 +25,7 @@ from calibrate.utils.norm_pipeline import CalibrationSettings, contact_normalize
 from experiments.indentation_analysis.geometry import fit_sphere
 from experiments.indentation_analysis.tracking import Parameters, Patch, extract_patch, track
 from experiments.video_evaluation import MeasurementSeries, VideoTiming, evaluate_video_timing
+from optical_learning.background import require_contact_offset
 from optical_learning.model import OpticalPair
 from optical_learning.samples import prepare_calibration_frame, validate_calibration_frames
 from optical_learning.validation import (
@@ -325,7 +326,7 @@ def _apply_fit(row: dict, arrays: dict, estimate, truth: np.ndarray | None) -> N
 def _model_input(record: dict, calibration, residual: np.ndarray, valid: np.ndarray) -> dict:
     frame = record['frame']
     grid = frame.systems.observation
-    return dict(
+    values = dict(
         xyz=grid.xyz, valid_mask=grid.valid_mask, geometry_valid_mask=record['geometry_valid_mask'],
         geometry_stage=frame.geometry_stage, st=grid.st, color_residual_grid=residual,
         photometric_valid_mask=valid, coordinate_kind=COORDINATE_KIND,
@@ -334,6 +335,9 @@ def _model_input(record: dict, calibration, residual: np.ndarray, valid: np.ndar
         rgb_transfer_function=CAMERA_RGB_TRANSFER_FUNCTION, contact_offset_mm=frame.contact_offset_mm,
         **{RGB_RESIDUAL_ALIGNMENT_KEY: residual_alignment(calibration.metadata)},
     )
+    if 'background_sha256' in calibration.metadata:
+        values['background_sha256'] = calibration.metadata['background_sha256']
+    return values
 
 
 def _reference_metrics(record: dict, pair: OpticalPair, settings: CalibrationSettings, half_width: float,
@@ -622,6 +626,8 @@ def evaluate(records: Iterable[dict], settings: CalibrationSettings, model_path:
         video_timing = VideoTiming.from_config(config)
     half_width = get_curvature_smoothing_half_width_mm(config)
     pair = OpticalPair.load(model_path.parent)
+    require_contact_offset(pair.lut.metadata.get('contact_offset_mm'), settings.contact_offset_mm,
+                           'Normal model contact_offset_mm')
     if pair.background.curvature_smoothing_half_width_mm != half_width:
         raise ValueError('Background model and config use different curvature smoothing')
     model_reference = pair.lut.metadata.get('reference_image')

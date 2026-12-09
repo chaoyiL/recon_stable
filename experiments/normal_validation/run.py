@@ -24,6 +24,7 @@ from matplotlib.font_manager import FontProperties
 
 from calibrate.utils.norm_pipeline import DEFAULT_CONTACT_CORE_RADIUS_FRACTION
 from experiments.trajectory.runner import read_samples
+from optical_learning.background import require_contact_offset
 from optical_learning.model import OpticalPair
 from reconstruction.get_surface import build_reconstruction_provider
 from reconstruction.pipeline import (
@@ -130,6 +131,9 @@ def _prepare_frame_caches(
     pair = OpticalPair.from_lut(model_path.parent, calibration)
     bg_smooth = get_curvature_smoothing_half_width_mm(config)
     offset_mm = load_contact_surface_offset_mm(config_path)
+    require_contact_offset(pair.contact_offset_mm, offset_mm, 'Normal model contact_offset_mm')
+    if pair.background.curvature_smoothing_half_width_mm != bg_smooth:
+        raise ValueError('Background model and configuration use different curvature smoothing half-widths')
 
     reference = load_linear_image(reference_path)
     provider = build_reconstruction_provider(config_path)

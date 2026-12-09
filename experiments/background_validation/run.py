@@ -32,7 +32,7 @@ from experiments.normal_validation.run import (
     _transform_point,
 )
 from experiments.trajectory.runner import read_samples
-from optical_learning.background import BackgroundMLP
+from optical_learning.background import BackgroundMLP, require_contact_offset
 from optical_learning.model import OpticalPair
 from optical_learning.validation import background_false_slope_metrics
 from reconstruction.get_surface import build_reconstruction_provider
@@ -156,10 +156,16 @@ def _prepare_session_frames(
         background = OpticalPair.from_lut(model_path.parent, calibration).background
     else:
         background_path = background_model
-        with np.load(background_path, allow_pickle=False) as data:
-            if str(data['chart_id']) != calibration.metadata['coordinate_chart_id']:
+        paired_path = (model_path.parent / calibration.metadata['background_model']).resolve()
+        if background_path.resolve() == paired_path:
+            background = OpticalPair.from_lut(model_path.parent, calibration).background
+        else:
+            background = BackgroundMLP.load(background_path)
+            if background.chart_id != calibration.metadata['coordinate_chart_id']:
                 raise ValueError('Background model and material grid use different material charts')
-        background = BackgroundMLP.load(background_path)
+            require_contact_offset(background.contact_offset_mm, offset_mm, 'Background contact_offset_mm')
+    require_contact_offset(calibration.metadata.get('contact_offset_mm'), offset_mm,
+                           'Normal model contact_offset_mm')
     if background.curvature_smoothing_half_width_mm != bg_smooth:
         raise ValueError('Background model and configuration use different curvature smoothing half-widths')
 

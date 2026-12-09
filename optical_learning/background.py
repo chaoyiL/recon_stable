@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 import numpy as np
 from scipy.special import expit
@@ -11,6 +12,25 @@ FEATURE_ORDER = ('s', 't', 'k11_per_mm', 'k12_per_mm', 'k22_per_mm')
 FOURIER_FREQUENCIES = (1, 2, 4, 8)  # Cycles across a normalized material coordinate.
 WIDTHS = (len(FEATURE_ORDER) + 4 * len(FOURIER_FREQUENCIES), 32, 32, 3)
 POSITION_ENCODING = 'raw_st_and_fourier_sin_cos'
+
+
+def contact_offset_value(value, label: str) -> float:
+    """Read one finite numeric contact-surface offset in millimetres."""
+    array = np.asarray(value)
+    if array.shape != () or array.dtype.kind not in 'fiu':
+        raise ValueError(f'{label} must be a finite scalar in mm')
+    offset = float(array.item())
+    if not np.isfinite(offset):
+        raise ValueError(f'{label} must be a finite scalar in mm')
+    return offset
+
+
+def require_contact_offset(value, expected, label: str) -> None:
+    """Require offsets to agree within the existing metadata precision in mm."""
+    actual = contact_offset_value(value, label)
+    expected_offset = contact_offset_value(expected, 'Expected contact offset')
+    if not np.isclose(actual, expected_offset, rtol=0, atol=1e-9):
+        raise ValueError(f'{label} differs from the expected contact-surface offset')
 
 
 @dataclass(frozen=True)
@@ -51,6 +71,8 @@ class BackgroundMLP:
     curvature_mean: np.ndarray
     curvature_scale: np.ndarray
     curvature_smoothing_half_width_mm: float = 0.0
+    chart_id: str | None = None
+    contact_offset_mm: float | None = None
 
     def predict(self, features: np.ndarray, *, curvature_smoothing_half_width_mm: float = 0.0) -> np.ndarray:
         """Predict linear RGB from float material coordinates and curvature in mm^-1."""
@@ -59,7 +81,14 @@ class BackgroundMLP:
         inputs = encode_inputs(features, self.curvature_mean, self.curvature_scale)
         return expit(logits(self.layers, inputs))
 
-    def save(self, path: Path, chart_id: str) -> None:
+    def save(self, path: Path, chart_id: str, *, contact_offset_mm: float) -> None:
+        if not isinstance(chart_id, str) or not chart_id:
+            raise ValueError('Background chart_id must be a nonempty string')
+        offset = contact_offset_value(contact_offset_mm, 'Background contact_offset_mm')
+        if self.chart_id is not None and self.chart_id != chart_id:
+            raise ValueError('Background model is already bound to another material chart')
+        if self.contact_offset_mm is not None:
+            require_contact_offset(self.contact_offset_mm, offset, 'Background contact_offset_mm')
         arrays = {}
         for index, (weight, bias) in enumerate(self.layers):
             arrays[f'weight_{index}'] = weight
@@ -69,11 +98,12 @@ class BackgroundMLP:
                             position_encoding=POSITION_ENCODING, fourier_frequencies=FOURIER_FREQUENCIES,
                             color_space='linear_rgb', curvature_mean=self.curvature_mean,
                             curvature_scale=self.curvature_scale,
+                            contact_offset_mm=np.asarray(offset, np.float64),
                             curvature_smoothing_half_width_mm=self.curvature_smoothing_half_width_mm,
                             **arrays)
 
     @classmethod
-    def load(cls, path: Path) -> 'BackgroundMLP':
+    def load(cls, path: str | Path | BinaryIO) -> 'BackgroundMLP':
         with np.load(path, allow_pickle=False) as data:
             if (int(data['format_version']) != 1 or tuple(data['widths']) != WIDTHS
                     or str(data['position_encoding']) != POSITION_ENCODING
@@ -86,7 +116,12 @@ class BackgroundMLP:
             half_width = float(data.get('curvature_smoothing_half_width_mm', 0.0))
             if not np.isfinite(half_width) or half_width < 0:
                 raise ValueError('Invalid curvature smoothing half-width in model')
-            return cls(layers, data['curvature_mean'], data['curvature_scale'], half_width)
+            chart_id = str(data['chart_id'])
+            if not chart_id:
+                raise ValueError('Background chart_id must be a nonempty string')
+            offset = (contact_offset_value(data['contact_offset_mm'], 'Background contact_offset_mm')
+                      if 'contact_offset_mm' in data else None)
+            return cls(layers, data['curvature_mean'], data['curvature_scale'], half_width, chart_id, offset)
 
 
 def fit_background(

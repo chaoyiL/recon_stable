@@ -45,7 +45,8 @@ def summarize_sweep(results: dict[float, Trial], baseline: float) -> list[dict]:
     return summaries
 
 
-def run(run_directory: Path, thresholds: Sequence[float] | None, output: Path) -> None:
+def run(run_directory: Path, thresholds: Sequence[float] | None, output: Path, *,
+        allow_legacy_reconstruction_cache: bool = False) -> None:
     inputs = json.loads((run_directory / 'metrics.json').read_text(encoding='utf-8'))['inputs']
     baseline = inputs['contact_threshold_mm']
     if thresholds is None:
@@ -61,8 +62,8 @@ def run(run_directory: Path, thresholds: Sequence[float] | None, output: Path) -
         folder = output / f'threshold_{threshold:g}mm'
         results[threshold] = run_trial(
             inputs, folder, contact_threshold_mm=threshold,
-            experimental_contact_offset_mm=None if cached else inputs.get('experimental_contact_offset_mm'),
-            reconstruction_dir=Path(cached) if cached else None, save_reconstructions=not cached)
+            reconstruction_dir=Path(cached) if cached else None, save_reconstructions=not cached,
+            allow_legacy_reconstruction_cache=allow_legacy_reconstruction_cache)
         if not cached:
             cached = folder/'reconstruction'
 
@@ -78,10 +79,13 @@ def main() -> None:
     parser.add_argument('--thresholds-mm', nargs='+', type=float,
                         help='接触位移门槛的绝对值，默认从基准档起每 0.2 mm 测一档，共六档')
     parser.add_argument('--output', type=Path, help='默认 assets/reconstruction/traj/<北京时间>')
+    parser.add_argument('--allow-legacy-reconstruction-cache', action='store_true',
+                        help='允许复用缺少来源清单的历史点云')
     args = parser.parse_args()
     output = args.output or OUTPUT_ROOT / datetime.now(ZoneInfo('Asia/Shanghai')).strftime('%Y%m%d_%H%M%S')
     cv2.setNumThreads(1)
-    run(args.run_directory.resolve(), args.thresholds_mm, output.resolve())
+    run(args.run_directory.resolve(), args.thresholds_mm, output.resolve(),
+        allow_legacy_reconstruction_cache=args.allow_legacy_reconstruction_cache)
 
 
 if __name__ == '__main__':

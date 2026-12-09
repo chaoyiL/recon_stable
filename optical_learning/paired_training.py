@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, replace
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -70,24 +71,38 @@ def _prepare_frames(records: Iterable[dict], settings, half_width: float) -> tup
         background, contact = frame.background_valid, frame.contact_valid
         included = frame.normal_valid | background
         rgb = record['observed_color_grid']
-        curv = np.asarray(record['curvature_grid_per_mm'], np.float32)
+        pure_bend = record.get('sample_kind') == 'pure_bend'
+        curv = None if pure_bend else np.asarray(record['curvature_grid_per_mm'], np.float32)
         contact_u = None
         if contact.any():
             core_depth = record.get('core_normalization_depth_mm', record.get('indentation_depth_mm'))
-            if (settings.sphere_radius_mm is not None and 'contact_center_parameters' in record
+            radius = record.get('sphere_radius_mm', settings.sphere_radius_mm)
+            if (radius is not None and 'contact_center_parameters' in record
                     and core_depth is not None):
                 u_grid, _ = contact_normalized_radius_grid(
                     record['frame'], record['contact_center_parameters'],
-                    settings.sphere_radius_mm, core_depth,
+                    radius, core_depth,
                 )
                 contact_u = u_grid[contact]
-        elif settings.sphere_radius_mm is not None and 'contact_center_parameters' in record:
+        elif pure_bend or ('contact_center_parameters' in record
+                           and record.get('sphere_radius_mm', settings.sphere_radius_mm) is not None):
             contact_u = np.empty(0, np.float32)
+        if pure_bend:
+            slopes = np.empty((0, 2), np.float32)
+            contact_curvature = np.empty((0, 3), np.float32)
+            normals = np.empty((0, 3), np.float32)
+            tangent_frames = np.empty((0, 3, 2), np.float32)
+            unsmoothed_curvature = None
+        else:
+            slopes = record['slope_grid'][contact]
+            contact_curvature = curv[contact]
+            normals = record['reference_normals'][contact]
+            tangent_frames = record['tangent_frames'][contact]
+            unsmoothed_curvature = curv[included]
         frames.append(FrameSamples(
             record['frame'].image_key, frame.features[included], rgb[included],
-            frame.normal_valid[included], background[included], contact[included], record['slope_grid'][contact],
-            curv[contact], record['reference_normals'][contact],
-            record['tangent_frames'][contact], curv[included], contact_u,
+            frame.normal_valid[included], background[included], contact[included], slopes,
+            contact_curvature, normals, tangent_frames, unsmoothed_curvature, contact_u,
             validation_background_mask=frame.validation_background_valid[included],
         ))
     if reference is None:
@@ -466,7 +481,12 @@ def train_contact_models(
         contact_core_radius_fraction=core_fraction,
         **{RGB_RESIDUAL_ALIGNMENT_KEY: RAW_RESIDUAL_ALIGNMENT},
     )
-    final_background.save(background_file, chart_id)
+    final_background.save(background_file, chart_id, contact_offset_mm=settings.contact_offset_mm)
+    digest = hashlib.sha256()
+    with background_file.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    metadata['background_sha256'] = digest.hexdigest()
     replace(final_normal, metadata=metadata).save(normal_file)
     (lut_output / 'training.json').write_text(json.dumps(report, indent=2, allow_nan=False) + '\n', encoding='utf-8')
     return report

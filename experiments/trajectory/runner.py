@@ -78,14 +78,11 @@ def frame_record() -> dict:
     )
 
 
-def reconstruct_frame(image: Path, config: Path, model: Path, reference: Path, *,
-                      experimental_contact_offset_mm: float | None = None) -> tuple[Reconstruction | None, dict]:
+def reconstruct_frame(image: Path, config: Path, model: Path, reference: Path) -> tuple[Reconstruction | None, dict]:
     """Reconstruct one image and retain the solver fields shared by every fit."""
     record = frame_record()
     try:
-        result, _ = reconstruct_image(image, config, calibration_file=str(model),
-                                      reference_image=str(reference),
-                                      experimental_contact_offset_mm=experimental_contact_offset_mm)
+        result, _ = reconstruct_image(image, config, calibration_file=str(model), reference_image=str(reference))
         record.update(status='contact_failed', solver_iterations=int(result.solver_iterations),
                       solver_istop=int(result.solver_istop),
                       deepest_displacement_mm=float(result.displacement[result.valid_mask].min()))
@@ -179,14 +176,15 @@ def save_frame_table(path: Path, samples: list[Sample], records: list[dict]) -> 
 def run(session: Path, config: Path, model: Path | None, reference: Path | None,
         diameter_mm: float, output: Path, *, reconstruction_dir: Path | None = None,
         save_reconstructions: bool = False, contact_threshold_mm: float | None = None,
-        experimental_contact_offset_mm: float | None = None) -> dict:
+        material_grid_file: Path | None = None, allow_legacy_reconstruction_cache: bool = False) -> dict:
     """Reconstruct or reuse trajectory frames, track contacts, and evaluate timing."""
     from .video import run as run_trajectory
 
     return run_trajectory(session, config, model, reference, diameter_mm, output,
                           reconstruction_dir=reconstruction_dir, save_reconstructions=save_reconstructions,
                           contact_threshold_mm=contact_threshold_mm,
-                          experimental_contact_offset_mm=experimental_contact_offset_mm)
+                          material_grid_file=material_grid_file,
+                          allow_legacy_reconstruction_cache=allow_legacy_reconstruction_cache)
 
 
 def main() -> None:
@@ -194,14 +192,16 @@ def main() -> None:
     parser.add_argument('session', type=Path, help='含 camera.avi、frames.csv、points.csv 的视频目录，或含 images/、points.csv 的逐图采集目录')
     parser.add_argument('--calibration', type=Path, help='法向模型，默认使用配置')
     parser.add_argument('--reference-image', type=Path, help='模型配对的参考图，默认使用配置')
+    parser.add_argument('--material-grid', type=Path, help='模型配对的材料网格，默认随模型或配置选择')
     parser.add_argument('--config', type=Path, default=DEFAULT_CONFIG_PATH)
     parser.add_argument('--diameter-mm', type=float, default=6.)
     parser.add_argument('--reconstruction-dir', type=Path,
                         help='复用已有 frame_000001.npz 等局部重建点云')
     parser.add_argument('--save-reconstructions', action='store_true', help='保存各帧局部重建点云供复用')
+    parser.add_argument('--allow-legacy-reconstruction-cache', action='store_true',
+                        help='允许复用缺少来源清单的历史点云')
     parser.add_argument('--contact-threshold-mm', '--threshold-mm', dest='contact_threshold_mm', type=float,
                         help='接触位移阈值，默认使用追踪器验证参数')
-    parser.add_argument('--experimental-contact-offset-mm', type=float, help='实验用 marker 到接触面的偏移量')
     parser.add_argument('--output', type=Path, help='默认 assets/reconstruction/traj/<北京时间>')
     args = parser.parse_args()
     output = args.output or OUTPUT_ROOT / datetime.now(ZoneInfo('Asia/Shanghai')).strftime('%Y%m%d_%H%M%S')
@@ -212,7 +212,8 @@ def main() -> None:
         args.diameter_mm, output.resolve(),
         reconstruction_dir=args.reconstruction_dir.resolve() if args.reconstruction_dir else None,
         save_reconstructions=args.save_reconstructions, contact_threshold_mm=args.contact_threshold_mm,
-        experimental_contact_offset_mm=args.experimental_contact_offset_mm)
+        material_grid_file=args.material_grid.resolve() if args.material_grid else None,
+        allow_legacy_reconstruction_cache=args.allow_legacy_reconstruction_cache)
 
 
 if __name__ == '__main__':

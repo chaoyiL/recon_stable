@@ -5,19 +5,22 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import nullcontext
+import csv
 from dataclasses import dataclass
 from itertools import islice
 from multiprocessing import get_context
 from pathlib import Path
+import re
 from tempfile import NamedTemporaryFile
 from threading import local
 
 import cv2
 import numpy as np
+import yaml
 
 from optical_anno.storage import file_sha256, read_json, write_audit_csv, write_json
 
-from .alignment import AlignedFrame, align_frames, export_frames, save_alignment
+from .alignment import AlignedFrame, _read_csv, _timeline, align_frames, export_frames, save_alignment
 from .audit import audit_light, sample_light, write_preview
 from .configuration import CONFIG_SCOPE, calibration_config_sha256, matches_legacy_config
 
@@ -107,6 +110,52 @@ class Run:
                 export_frames(source / 'camera.avi', frames, images)
             save_alignment(destination / 'alignment.csv', frames)
         return frames
+
+
+@dataclass(frozen=True)
+class BundleEvaluationRun(Run):
+    bundle_dir: Path
+    bundle_fingerprint: str
+    radius_mm: float
+
+    @property
+    def anchor_path(self) -> Path:
+        return self.bundle_dir / 'reference' / 'reference_surface.npz'
+
+    @property
+    def sessions(self) -> dict[str, Path]:
+        return {VALIDATION: self.validation}
+
+    def settings(self):
+        from calibrate.utils.norm_pipeline import parse_settings
+        return parse_settings(self.config, dict(
+            method='mlp8', sphere_radius_mm=self.radius_mm, reference_image=self.reference,
+            work_dir=self.anchor_path.parent,
+        ))
+
+    def builder(self, *, reuse_anchor: bool = True):
+        from .geometry import PreciseGeometryBuilder
+        if not self.anchor_path.is_file():
+            raise FileNotFoundError(f'标定包缺少参考曲面：{self.anchor_path}')
+        return PreciseGeometryBuilder(self.config, self.reference, self.anchor_path.parent,
+                                      radius_mm=self.radius_mm, anchor_path=self.anchor_path)
+
+    def verify_inputs(self, *, initialize: bool = False) -> None:
+        paths = {'hand_eye': self.hand_eye, **{
+            f'{VALIDATION}/{name}': self.validation / name for name in ('camera.avi', 'frames.csv', 'points.csv')
+        }}
+        inputs = dict(format_version=1, bundle=str(self.bundle_dir), bundle_fingerprint=self.bundle_fingerprint,
+                      sphere_radius_mm=self.radius_mm,
+                      sources={key: dict(path=str(path), sha256=file_sha256(path)) for key, path in paths.items()})
+        path = self.output / 'inputs.json'
+        if path.exists():
+            if read_json(path) != inputs:
+                raise ValueError(f'{path} 与当前标定包或验证数据不一致，请选择新的工作目录')
+        elif initialize:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_json(path, inputs)
+        else:
+            raise ValueError(f'请先执行 prepare 生成 {path}')
 
 
 _AUDIT_WORKER = None
@@ -202,7 +251,8 @@ def _prepare_presence(run: Run, camera) -> None:
         directory = run.output / name
         path = directory / 'contact_audit.json'
         if not path.is_file():
-            check_presence(directory, camera, radius_mm=SPHERE_RADIUS_MM, exclusion_margin_px=margin)
+            check_presence(directory, camera, radius_mm=getattr(run, 'radius_mm', SPHERE_RADIUS_MM),
+                           exclusion_margin_px=margin)
         rows = read_json(path)['frames']
         suspects = [dict(image=row['image'], action='', reason='') for row in rows
                     if row['geometry'] == 'contact' and row['outcome'] != 'supported']
@@ -339,7 +389,8 @@ def _accepted_frames(run: Run, name: str) -> tuple[list[AlignedFrame], dict, dic
                       validation_exclusions_sha256=file_sha256(exclusions_path))
     counts.update(light_audit=str(audit_path), light_decisions=str(review_path),
                   contact_audit=str(contact_path), contact_decisions=str(contact_review),
-                  chart_id=report['coordinate_chart_id'], sphere_radius_mm=SPHERE_RADIUS_MM,
+                  chart_id=report['coordinate_chart_id'],
+                  sphere_radius_mm=getattr(run, 'radius_mm', SPHERE_RADIUS_MM),
                   background_exclusion_margin_px=settings.background_contact_exclusion_margin_px,
                   deep_contact_depth_mm=settings.deep_contact_depth_mm,
                   deep_background_exclusion_margin_px=settings.deep_background_contact_exclusion_margin_px,
@@ -376,6 +427,218 @@ def _records(run: Run, name: str, frames: list[AlignedFrame], workers: int,
                 yield record
 
 
+@dataclass(frozen=True)
+class TrainingSession:
+    name: str
+    kind: str
+    path: Path
+    selection_file: Path
+    selection_basis: str
+    selection: dict[int, str]
+    sphere_radius_mm: float | None
+
+
+@dataclass(frozen=True)
+class CaptureFrame:
+    frame_id: int
+    elapsed_s: float
+    video_time_s: float
+
+    @property
+    def key(self) -> str:
+        return f'frame_{self.frame_id:06d}.png'
+
+
+def _manifest_path(value, base: Path, label: str) -> Path:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f'{label} 必须是非空路径')
+    path = Path(value).expanduser()
+    return (path if path.is_absolute() else base / path).resolve()
+
+
+def _read_training_manifest(path: Path) -> tuple[list[TrainingSession], list[Path]]:
+    """Load explicit frame decisions and session identities for multi-video training."""
+    path = path.expanduser().resolve()
+    data = yaml.safe_load(path.read_text(encoding='utf-8'))
+    if not isinstance(data, dict) or set(data) != {'format_version', 'sessions', 'validation_sessions'}:
+        raise ValueError(f'{path} 必须包含 format_version、sessions 和 validation_sessions')
+    if data['format_version'] != 1 or not isinstance(data['sessions'], list) or not data['sessions']:
+        raise ValueError(f'{path} 的格式版本或训练场次无效')
+    if not isinstance(data['validation_sessions'], list) or not data['validation_sessions']:
+        raise ValueError(f'{path} 需显式列出独立验证场次')
+    validations = [_manifest_path(value, path.parent, 'validation_sessions')
+                   for value in data['validation_sessions']]
+    if len(set(validations)) != len(validations):
+        raise ValueError('验证场次重复')
+    sessions = []
+    for raw in data['sessions']:
+        required = {'id', 'kind', 'path', 'selection_file', 'selection_basis'}
+        if (not isinstance(raw, dict) or not required <= raw.keys()
+                or set(raw) - required - {'sphere_radius_mm'}):
+            raise ValueError(f'{path} 存在字段无效的训练场次')
+        name, kind = raw['id'], raw['kind']
+        if not isinstance(name, str) or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*', name) is None:
+            raise ValueError('场次 id 只能包含字母、数字、下划线和连字符')
+        if kind not in ('measured_sphere', 'pure_bend'):
+            raise ValueError(f'{name}: kind 应为 measured_sphere 或 pure_bend')
+        basis = raw['selection_basis']
+        if not isinstance(basis, str) or not basis.strip():
+            raise ValueError(f'{name}: 请说明帧接触状态及候选帧的依据')
+        radius = raw.get('sphere_radius_mm')
+        if kind == 'measured_sphere':
+            if isinstance(radius, bool) or not isinstance(radius, (int, float)) or not np.isfinite(radius) or radius <= 0:
+                raise ValueError(f'{name}: sphere_radius_mm 必须是有限正数')
+            radius = float(radius)
+        elif radius is not None:
+            raise ValueError(f'{name}: 纯弯曲场次不使用球半径')
+        session_path = _manifest_path(raw['path'], path.parent, f'{name}.path')
+        selection_path = _manifest_path(raw['selection_file'], path.parent, f'{name}.selection_file')
+        with selection_path.open(encoding='utf-8-sig', newline='') as stream:
+            reader = csv.DictReader(stream)
+            if not {'frame_id', 'contact_state'} <= set(reader.fieldnames or ()):
+                raise ValueError(f'{selection_path} 需包含 frame_id 和 contact_state 列')
+            selection = {}
+            for row in reader:
+                try:
+                    frame_id = int(row['frame_id'])
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f'{selection_path} 的帧编号无效') from exc
+                state = row['contact_state']
+                allowed = ('contact', 'no_contact') if kind == 'measured_sphere' else ('pure_bend',)
+                if frame_id < 1 or frame_id in selection or state not in allowed:
+                    raise ValueError(f'{selection_path} 的帧编号或接触状态无效：{frame_id}, {state}')
+                selection[frame_id] = state
+        if not selection:
+            raise ValueError(f'{selection_path} 必须至少指定一帧')
+        sessions.append(TrainingSession(name, kind, session_path, selection_path, basis.strip(), selection, radius))
+    if len({s.name for s in sessions}) != len(sessions) or len({s.path for s in sessions}) != len(sessions):
+        raise ValueError('训练场次 id 或路径重复')
+    if not any(s.kind == 'measured_sphere' for s in sessions):
+        raise ValueError('训练需要带实测球心的接触场次')
+    train_videos = {file_sha256(session.path / 'camera.avi') for session in sessions}
+    if len(train_videos) != len(sessions):
+        raise ValueError('训练场次包含相同录像')
+    if train_videos & {file_sha256(session / 'camera.avi') for session in validations}:
+        raise ValueError('训练和验证场次使用了相同录像')
+    return sessions, validations
+
+
+def _capture_frames(session: Path) -> list[CaptureFrame]:
+    source = session / 'frames.csv'
+    rows = _read_csv(source, ('frame_id', 'elapsed_s', 'timestamp_utc', 'video_time_s'))
+    ids, elapsed = _timeline(rows, 'frame_id', source)
+    video_times = np.asarray([float(row['video_time_s']) for row in rows])
+    if (not np.array_equal(ids, np.arange(1, len(ids) + 1))
+            or not np.isfinite(video_times).all() or video_times[0] != 0
+            or np.any(np.diff(video_times) <= 0)):
+        raise ValueError(f'{source} 的帧编号或录像时间无效')
+    return [CaptureFrame(int(frame_id), float(t), float(video_time))
+            for frame_id, t, video_time in zip(ids, elapsed, video_times)]
+
+
+def _manifest_records(sessions: list[TrainingSession], builder, output: Path, hand_eye: Path):
+    from .training import training_role
+
+    for session in sessions:
+        directory = output / 'sessions' / session.name
+        directory.mkdir(parents=True, exist_ok=True)
+        frames = (align_frames(session.path, hand_eye) if session.kind == 'measured_sphere'
+                  else _capture_frames(session.path))
+        ids = {frame.frame_id for frame in frames}
+        missing = session.selection.keys() - ids
+        if missing:
+            raise ValueError(f'{session.name}: 候选清单包含不存在的帧 {min(missing)}')
+        images = directory / 'images'
+        if any(not (images / frame.key).is_file() for frame in frames):
+            export_frames(session.path / 'camera.avi', frames, images)
+        if session.kind == 'measured_sphere':
+            save_alignment(directory / 'alignment.csv', frames)
+            from .geometry import PreciseGeometryBuilder
+            current = PreciseGeometryBuilder(builder.config_path, builder.settings.reference_image,
+                builder.anchor_path.parent, radius_mm=session.sphere_radius_mm, anchor_path=builder.anchor_path)
+            sequence = None
+        else:
+            current = builder
+            sequence = builder.pure_bend_sequence()
+        rows = []
+        try:
+            for index, frame in enumerate(frames, 1):
+                if frame.frame_id > max(session.selection):
+                    break
+                selected = frame.frame_id in session.selection
+                if not selected and sequence is None:
+                    continue
+                key = f'{session.name}/{frame.key}'
+                row = dict(image=key, frame_id=frame.frame_id, elapsed_s=frame.elapsed_s,
+                           declared_contact=session.selection.get(frame.frame_id),
+                           sphere_radius_mm=session.sphere_radius_mm)
+                try:
+                    if sequence is not None:
+                        record = sequence.advance(key, images / frame.key, selected=selected)
+                        if not selected:
+                            continue
+                    elif frame.position_source == 'endpoint':
+                        row['training_role'] = 'endpoint'
+                        rows.append(row)
+                        continue
+                    else:
+                        record = current.build(key, frame.center_camera_mm, images / frame.key)
+                    record['capture_frame_id'] = frame.frame_id
+                    record['capture_elapsed_s'] = frame.elapsed_s
+                    record['declared_contact'] = session.selection[frame.frame_id]
+                    row.update(geometry=record.get('contact_status', 'pure_bend'),
+                               indentation_depth_mm=record.get('indentation_depth_mm'),
+                               center_signed_distance_mm=record.get('center_signed_distance_mm'),
+                               training_role=training_role(record, builder.settings))
+                    rows.append(row)
+                    yield record
+                except (ValueError, RuntimeError, cv2.error, OSError) as exc:
+                    if selected:
+                        rows.append(dict(row, training_role='geometry_failed', reason=str(exc)))
+                if index == 1 or index % max(1, len(frames) // 10) == 0 or index == len(frames):
+                    print(f'{session.name}目标厚度几何 {index}/{len(frames)} 帧。', flush=True)
+        finally:
+            write_audit_csv(directory / 'selection.csv', rows)
+
+
+def _train_manifest(args) -> None:
+    from utils.config import get_curvature_smoothing_half_width_mm, load_config
+    from .geometry import PreciseGeometryBuilder
+    from .thickness_bundle import write_bundle_config, write_thickness_bundle
+    from .training import train
+
+    if args.offset_mm is None or not np.isfinite(args.offset_mm):
+        raise ValueError('--manifest 需要有限的 --offset-mm，单位 mm')
+    output = args.work_dir.expanduser().resolve()
+    if (output / 'config.yaml').exists() or (output / 'models').exists() or (output / 'reference').exists():
+        raise FileExistsError(f'标定包目录已使用，请选择新目录：{output}')
+    sessions, validations = _read_training_manifest(args.manifest)
+    output.mkdir(parents=True, exist_ok=True)
+    reference = args.reference.expanduser().resolve()
+    hand_eye = args.hand_eye.expanduser().resolve()
+    config = write_bundle_config(args.config, output, offset_mm=args.offset_mm, reference_image=reference)
+    first_sphere = next(session for session in sessions if session.kind == 'measured_sphere')
+    builder = PreciseGeometryBuilder(config, reference, output / 'reference', radius_mm=first_sphere.sphere_radius_mm)
+    sources = []
+    for session in sessions:
+        names = ('camera.avi', 'frames.csv', 'points.csv') if session.kind == 'measured_sphere' else ('camera.avi', 'frames.csv')
+        sources.append(dict(id=session.name, kind=session.kind, path=str(session.path),
+                            sphere_radius_mm=session.sphere_radius_mm, selection_file=str(session.selection_file),
+                            selection_sha256=file_sha256(session.selection_file), selection_basis=session.selection_basis,
+                            files={name: file_sha256(session.path / name) for name in names}))
+    inputs = dict(format_version=1, manifest=str(args.manifest.resolve()), manifest_sha256=file_sha256(args.manifest),
+                  config=str(config), config_sha256=file_sha256(config), reference=str(reference),
+                  reference_sha256=file_sha256(reference), hand_eye=str(hand_eye), hand_eye_sha256=file_sha256(hand_eye),
+                  contact_offset_mm=args.offset_mm, sessions=sources,
+                  validation_sessions=[dict(path=str(path), files={name: file_sha256(path / name)
+                      for name in ('camera.avi', 'frames.csv', 'points.csv')}) for path in validations])
+    write_json(output / 'training_inputs.json', inputs)
+    half_width = get_curvature_smoothing_half_width_mm(load_config(config))
+    train(_manifest_records(sessions, builder, output, hand_eye), builder.settings, builder.anchor,
+          output / 'models', half_width, annotation_source=inputs)
+    write_thickness_bundle(output)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('stage', choices=('align', 'prepare', 'train', 'evaluate'))
@@ -384,18 +647,62 @@ def main() -> None:
     parser.add_argument('--reference', type=Path, default=ASSETS / 'reference_flat.npz')
     parser.add_argument('--hand-eye', type=Path, default=ASSETS / 'camera_measurement_transform.json')
     parser.add_argument('--train-session', type=Path, default=ASSETS / 'cali_norm_videos' / TRAIN)
-    parser.add_argument('--validation-session', type=Path, default=ASSETS / 'cali_norm_videos' / VALIDATION)
+    parser.add_argument('--validation-session', type=Path, help='独立验证录像目录')
     parser.add_argument('--work-dir', type=Path, default=ASSETS / 'optical_anno_precise')
-    parser.add_argument('--workers', type=int, default=1, help='逐帧几何准备和评估的并行工作数')
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument('--manifest', type=Path, help='多场次训练规格 YAML，仅用于 train')
+    inputs.add_argument('--bundle', type=Path, help='逐厚度标定包，用于验证录像准备和评估')
+    parser.add_argument('--offset-mm', type=float, help='多场次标定包的接触面偏移，单位 mm')
+    parser.add_argument('--validation-radius-mm', type=float, help='标定包验证录像的实测球半径，单位 mm')
+    parser.add_argument('--workers', type=int, default=1, help='审核准备和评估的并行工作数；多场次训练按顺序处理')
     parser.add_argument('--save-reconstruction', action='store_true', help='评估时另存完整重建网格')
     parser.add_argument('--resume', action='store_true', help='评估时复用已校验的逐帧结果')
     args = parser.parse_args()
     if args.workers < 1:
         parser.error('--workers 必须为正整数')
     cv2.setNumThreads(1)
-    run = Run(*(path.expanduser().resolve() for path in (
-        args.config, args.reference, args.hand_eye, args.work_dir, args.train_session, args.validation_session,
-    )))
+    if args.manifest is not None:
+        if args.stage != 'train':
+            parser.error('--manifest 仅用于 train')
+        if args.validation_radius_mm is not None:
+            parser.error('--validation-radius-mm 仅用于 --bundle')
+        if args.workers != 1:
+            parser.error('多场次训练按顺序处理，请使用 --workers 1')
+        _train_manifest(args)
+        return
+    if args.offset_mm is not None:
+        parser.error('--offset-mm 需与 --manifest 一起使用')
+    if args.bundle:
+        if args.stage not in ('align', 'prepare', 'evaluate'):
+            parser.error('--bundle 用于 align、prepare 和 evaluate')
+        if args.validation_session is None or args.validation_radius_mm is None:
+            parser.error('--bundle 需要显式指定 --validation-session 和 --validation-radius-mm')
+        if not np.isfinite(args.validation_radius_mm) or args.validation_radius_mm <= 0:
+            parser.error('--validation-radius-mm 必须是有限正数')
+        from .thickness_bundle import load_thickness_bundle
+        bundle = load_thickness_bundle(args.bundle)
+        output = args.work_dir.expanduser().resolve()
+        if output.is_relative_to(bundle.directory):
+            parser.error('--work-dir 必须位于标定包目录之外')
+        validation = args.validation_session.expanduser().resolve()
+        training_inputs = bundle.directory / 'training_inputs.json'
+        if training_inputs.is_file():
+            video_sha = file_sha256(validation / 'camera.avi')
+            previous = read_json(training_inputs)
+            if any(item['files']['camera.avi'] == video_sha for item in previous['sessions']):
+                parser.error('验证录像与标定包的训练录像相同')
+        run = BundleEvaluationRun(bundle.config, bundle.reference, args.hand_eye.expanduser().resolve(),
+                                  output, validation, validation, bundle.directory, bundle.fingerprint,
+                                  args.validation_radius_mm)
+        models = bundle.directory / 'models'
+    else:
+        if args.validation_radius_mm is not None:
+            parser.error('--validation-radius-mm 需与 --bundle 一起使用')
+        validation = args.validation_session or ASSETS / 'cali_norm_videos' / VALIDATION
+        run = Run(*(path.expanduser().resolve() for path in (
+            args.config, args.reference, args.hand_eye, args.work_dir, args.train_session, validation,
+        )))
+        models = run.output / 'models'
     if args.stage == 'align':
         run.verify_inputs(initialize=True)
         for name in run.sessions:
@@ -413,7 +720,6 @@ def main() -> None:
             raise ValueError('光场审核使用的材料图表与当前参考图表不一致')
         records = _records(run, name, frames, args.workers,
                            include_for_lut=include_for_lut if args.stage == 'train' else None)
-        models = run.output / 'models'
         if args.stage == 'train':
             from utils.config import get_curvature_smoothing_half_width_mm, load_config
             from .training import train

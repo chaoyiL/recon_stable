@@ -30,17 +30,19 @@ class Trial:
     def position_rmse(self, mask):
         try:
             rotation, shift = rigid_transform(self.camera[mask], self.truth[mask])
-        except ValueError:
+        except (ValueError, np.linalg.LinAlgError):
             return None
         delta = self.camera[mask] @ rotation.T + shift - self.truth[mask]
-        return float(np.mean(np.sum(delta**2, axis=1))**.5)
+        rmse = float(np.mean(np.sum(delta**2, axis=1))**.5)
+        return rmse if np.isfinite(rmse) else None
 
 
 def run_trial(inputs, directory, **overrides) -> Trial:
     model = Path(inputs['model']) if inputs.get('model') else None
     reference = Path(inputs['reference_image']) if inputs.get('reference_image') else None
+    grid = Path(inputs['material_grid_file']) if inputs.get('material_grid_file') else None
     metrics = run(Path(inputs['session_directory']), Path(inputs['config']), model, reference,
-                  inputs['sphere_diameter_mm'], directory, **overrides)
+                  inputs['sphere_diameter_mm'], directory, material_grid_file=grid, **overrides)
     with (directory/'frames.csv').open(encoding='utf-8', newline='') as stream:
         rows = list(csv.DictReader(stream))
 

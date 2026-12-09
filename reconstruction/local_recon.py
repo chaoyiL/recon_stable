@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from optical_learning.background import require_contact_offset
 from utils.color_difference import RGB_RESIDUAL_ALIGNMENT_KEY, residual_alignment
 from utils.calibration_store import resolve_artifacts
 from utils.config import load_config
@@ -570,12 +571,23 @@ def load_reconstruction_arrays(data, expected_metadata=None, *, include_st=False
             actual_offset = data.get('contact_offset_mm', metadata.get('contact_offset_mm'))
             expected_offset = expected.get('contact_offset_mm')
             try:
-                offsets = np.asarray([actual_offset, expected_offset], np.float64)
-            except (TypeError, ValueError):
-                raise ValueError('Normal model/input requires contact_offset_mm; rerun calibration') from None
-            if (offsets.shape != (2,) or not np.isfinite(offsets).all()
-                    or not np.isclose(offsets[0], offsets[1], rtol=0, atol=1e-9)):
-                raise ValueError('Normal model/input contact_offset_mm mismatch; rerun calibration')
+                require_contact_offset(actual_offset, expected_offset, 'Normal model/input contact_offset_mm')
+                if 'contact_offset_mm' in data and 'contact_offset_mm' in metadata:
+                    require_contact_offset(metadata['contact_offset_mm'], expected_offset,
+                                           'Input metadata contact_offset_mm')
+            except ValueError as exc:
+                raise ValueError(f'{exc}; rerun calibration') from exc
+        if 'background_sha256' in expected:
+            expected_hash = expected['background_sha256']
+            input_hash = data.get('background_sha256', metadata.get('background_sha256'))
+            input_array = np.asarray(input_hash)
+            actual_hash = input_array.item() if input_array.shape == () else None
+            if (not isinstance(expected_hash, str) or len(expected_hash) != 64
+                    or any(char not in '0123456789abcdef' for char in expected_hash)
+                    or not isinstance(actual_hash, str) or actual_hash != expected_hash
+                    or ('background_sha256' in data and 'background_sha256' in metadata
+                        and metadata['background_sha256'] != expected_hash)):
+                raise ValueError('Normal model/input background_sha256 mismatch; regenerate the residual')
     if new_path and (actual['frame_convention']!=FRAME_CONVENTION
                      or actual['residual_domain']!='material_grid' or actual['color_space']!='linear_rgb'):
         raise ValueError('New coordinate input requires shared frames and material-grid linear RGB')
@@ -620,12 +632,9 @@ def load_reconstruction_arrays(data, expected_metadata=None, *, include_st=False
     return xyz,colors,geometry,photo,trusted
 
 
-def reconstruct_from_input(data, calibration, settings, *,
-                           experimental_contact_offset_mm: float | None = None) -> LocalReconstructionResult:
+def reconstruct_from_input(data, calibration, settings) -> LocalReconstructionResult:
     """Shared inference policy for image pipelines and preassembled NPZ inputs."""
     expected_metadata = calibration.metadata
-    if experimental_contact_offset_mm is not None:
-        expected_metadata = dict(expected_metadata, contact_offset_mm=experimental_contact_offset_mm)
     xyz, colors, valid, photo, trusted, st = load_reconstruction_arrays(
         data, expected_metadata, include_st=True)
     result = reconstruct_local_surface(

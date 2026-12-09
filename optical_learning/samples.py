@@ -49,19 +49,25 @@ def prepare_calibration_frame(record: dict, settings: CalibrationSettings, half_
     if not np.isclose(frame.contact_offset_mm, settings.contact_offset_mm, rtol=0, atol=1e-9):
         raise ValueError(f'{frame.image_key}: contact surface offset differs from settings')
 
-    expected_shapes = dict(
-        observed_color_grid=(*shape, 3), photometric_valid_mask=shape,
-        slope_grid=(*shape, 2), sample_valid_mask=shape,
-        curvature_grid_per_mm=(*shape, 3), curvature_valid_mask=shape,
-        reference_normals=(*shape, 3), tangent_frames=(*shape, 3, 2),
-    )
+    pure_bend = record.get('sample_kind') == 'pure_bend'
+    expected_shapes = dict(observed_color_grid=(*shape, 3), photometric_valid_mask=shape)
+    if not pure_bend:
+        expected_shapes.update(
+            slope_grid=(*shape, 2), sample_valid_mask=shape,
+            curvature_grid_per_mm=(*shape, 3), curvature_valid_mask=shape,
+            reference_normals=(*shape, 3), tangent_frames=(*shape, 3, 2),
+        )
     for name, expected in expected_shapes.items():
         if np.shape(record[name]) != expected:
             raise ValueError(f'{frame.image_key}: {name} must have shape {expected}')
     if np.shape(grid.st) != (*shape, 2):
         raise ValueError(f'{frame.image_key}: observation st does not match the grid')
 
-    if 'background_exclusion_margin_px' in record:
+    if pure_bend:
+        if record.get('include_for_lut', False):
+            raise ValueError(f'{frame.image_key}: pure-bend frames are background-only')
+        margin_px = None
+    elif 'background_exclusion_margin_px' in record:
         margin_px = record['background_exclusion_margin_px']
     else:
         margin_px = resolve_background_exclusion_margin_px(
@@ -88,14 +94,15 @@ def prepare_calibration_frame(record: dict, settings: CalibrationSettings, half_
     common = (photo & grid.valid_mask & curvature.valid & np.isfinite(features).all(axis=-1)
               & np.isfinite(record['observed_color_grid']).all(axis=-1)
               & np.all((grid.st >= 0) & (grid.st <= 1), axis=-1))
-    normal_valid = (common & np.asarray(record['curvature_valid_mask'], bool)
+    normal_valid = (np.zeros(shape, dtype=bool) if pure_bend else
+                    common & np.asarray(record['curvature_valid_mask'], bool)
                     & np.isfinite(record['curvature_grid_per_mm']).all(axis=-1))
     background_valid = common & outside
     defect = settings.background_validation_defect
     validation_background_valid = background_valid
     if defect is not None:
         validation_background_valid = background_valid & sample_mask_to_surface(~defect.mask(frame.surface_mask), grid.uv)
-    include_for_lut = bool(record.get('include_for_lut', True))
+    include_for_lut = bool(record.get('include_for_lut', not pure_bend))
     if include_for_lut:
         contact_valid = (normal_valid & np.asarray(record['sample_valid_mask'], bool)
                          & np.isfinite(record['slope_grid']).all(axis=-1)

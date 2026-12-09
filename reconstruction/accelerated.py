@@ -9,7 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from optical_learning.background import encode_inputs
+from optical_learning.background import encode_inputs, require_contact_offset
 from optical_learning.model import OpticalPair
 from reconstruction.local_recon import LocalReconstructionResult
 from reconstruction.pipeline import (
@@ -68,13 +68,11 @@ class GPUReconstructionSession:
     def from_files(
         cls, image_path: str | Path, config_path: str | Path = DEFAULT_CONFIG_PATH, *,
         reference_image: str | None = None, material_grid_file: str | None = None,
-        calibration_file: str | None = None, experimental_contact_offset_mm: float | None = None,
-        lsmr_backend: str = 'auto',
+        calibration_file: str | None = None, lsmr_backend: str = 'auto',
     ) -> 'GPUReconstructionSession':
         """Create a session with the same model selection as the single-image CLI."""
         inputs = _resolve_image_inputs(image_path, config_path, reference_image=reference_image,
-                                       material_grid_file=material_grid_file, calibration_file=calibration_file,
-                                       experimental_contact_offset_mm=experimental_contact_offset_mm)
+                                       material_grid_file=material_grid_file, calibration_file=calibration_file)
         return cls(inputs, lsmr_backend=lsmr_backend)
 
     def __init__(self, inputs: _ImageReconstructionInputs, *, device=None, linear_solver: str | None = None,
@@ -84,7 +82,7 @@ class GPUReconstructionSession:
         if device is None:
             device = require_gpu_device()
         self.device = device
-        self.inputs = inputs
+        self._inputs = inputs
         self._frame_lock = Lock()
         self._closed = False
         calibration = inputs.calibration
@@ -92,12 +90,17 @@ class GPUReconstructionSession:
         self.residual_alignment = residual_alignment(calibration.metadata)
         if 'background_model' not in calibration.metadata:
             raise ValueError('所选 mlp8 模型缺少 background_model；请用 optical-train 重新生成配对模型')
-        self.background = OpticalPair.from_lut(inputs.settings.calibration_file.parent, calibration).background
+        pair = OpticalPair.from_lut(inputs.settings.calibration_file.parent, calibration)
+        require_contact_offset(pair.contact_offset_mm, inputs.contact_offset_mm, 'Normal model contact_offset_mm')
+        self.background = pair.background
         if self.background.curvature_smoothing_half_width_mm != inputs.curvature_smoothing_half_width_mm:
             raise ValueError('Reconstruction curvature smoothing differs from the Background calibration')
 
         reference = load_linear_image(inputs.reference_path)
-        self.marker_session = build_reconstruction_provider(inputs.config_path).session
+        provider = build_reconstruction_provider(inputs.config_path, contact_surface=True)
+        require_contact_offset(provider.contact_offset_mm, inputs.contact_offset_mm,
+                               'Reconstruction provider contact_offset_mm')
+        self.marker_session = provider.session
         reference_cache = MarkerFrameCache.from_linear_rgb(reference)
         self.reference_fit = _fit_frame(self.marker_session, reference, '参考图', frame_cache=reference_cache)
         self.camera = CameraModel(self.marker_session.camera, self.marker_session.distortion, reference.shape[:2])
@@ -131,7 +134,7 @@ class GPUReconstructionSession:
         with enable_x64():
             self.device_bounds = self._put(self.bounds)
             self.device_camera = self._put((self.camera.matrix, self.camera.distortion.ravel()))
-            self.offset = self._put(inputs.contact_offset_mm)
+            self._offset = self._put(inputs.contact_offset_mm)
             normal_method, normal_parameters = normal_model_parameters(calibration)
             if normal_method != 'mlp8':
                 raise ValueError(f'Unsupported normal model method: {normal_method!r}')
@@ -140,6 +143,14 @@ class GPUReconstructionSession:
             self.background_parameters = self._put((background.layers, background.curvature_mean,
                                                      background.curvature_scale))
             self._grid(self.pilot_shape)
+
+    @property
+    def inputs(self) -> _ImageReconstructionInputs:
+        return self._inputs
+
+    @property
+    def offset(self):
+        return self._offset
 
     def __enter__(self):
         return self
@@ -167,7 +178,7 @@ class GPUReconstructionSession:
         if shape not in self.grids:
             source = load_sampling_grid(
                 self.inputs.grid_path, self.inputs.calibration, self.camera, shape,
-                template_xy_mm=self.marker_session.xy, contact_offset_mm=self.inputs.calibration_offset_mm)
+                template_xy_mm=self.marker_session.xy, contact_offset_mm=self.inputs.contact_offset_mm)
             basis = self._put(prepare_material_basis(source.parameters, self.marker_session.xy))
             native, st = self._put((source.parameters, source.st))
             lower, upper = self.bounds

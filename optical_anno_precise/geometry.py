@@ -12,6 +12,7 @@ from scipy.optimize import least_squares
 
 from calibrate.utils.norm_pipeline import (
     FrameCalibrationData,
+    _frame_from_provider,
     _observed_frame_colors,
     load_frame_calibration_data,
     parse_settings,
@@ -296,3 +297,68 @@ class PreciseGeometryBuilder:
                     else int(frame.tracking['valid'].sum()),
             )
             return record
+
+    def pure_bend_sequence(self) -> 'PureBendSequence':
+        """Start chronological marker tracking for a verified no-contact video."""
+        return PureBendSequence(self)
+
+
+class PureBendSequence:
+    """Track every video frame and sample selected frames on the target chart."""
+
+    def __init__(self, builder: PreciseGeometryBuilder):
+        from reconstruction.get_surface import build_reconstruction_provider
+        from utils.reconstruction_interface import load_material_coordinate_specs
+
+        self.builder = builder
+        self.provider = build_reconstruction_provider(builder.config_path, contact_surface=True)
+        self.provider.bind_coordinate_chart(builder.anchor.chart)
+        self.provider.coordinate_chart_file = builder.anchor.chart_file
+        self.specs = load_material_coordinate_specs(builder.config_path)
+        self.segment = None
+
+    def _initialize(self, image: np.ndarray) -> dict:
+        from reconstruction.surface_reconstruction.markers import find_tracking_region
+        from reconstruction.surface_reconstruction.tracking import MarkerTracker, TrackingSeed, match_still_markers
+        from utils.image_io import linear_rgb_to_tracking_bgr8
+
+        anchor, session = self.builder.anchor, self.provider.session
+        bgr = linear_rgb_to_tracking_bgr8(image)
+        gray, region = find_tracking_region(bgr)
+        tracking = match_still_markers(
+            image, anchor.tracking['pixels'], session.ids, tracking_bgr=bgr, template_xy=session.xy,
+            row_direction=session.row_direction, region=region, reference_surface_mask=anchor.surface_mask,
+        )
+        result = session.fit_observations(tracking, prior_coefficients=anchor.coefficients)
+        if result['error'] or result['coefficients'] is None or result['info']['status'] == 'ambiguous':
+            raise ValueError(f'纯弯曲首帧 marker 身份或曲面拟合失败：{result["error"]}')
+        valid = np.asarray(result['marker_fit_valid'], bool)
+        pixels = np.where(valid[:, None], tracking['pixels'], result['projected_marker_pixels'])
+        session.tracker = MarkerTracker(TrackingSeed(session.ids.copy(), pixels, gray))
+        session.tracker.valid = valid.copy()
+        session.segment += 1
+        self.segment = session.segment
+        result.update(inner_region=region, segment=self.segment)
+        return result
+
+    def advance(self, key: str, image_path: str | Path, *, selected: bool) -> dict | None:
+        """Advance even over unselected images, retaining marker identities in time."""
+        from utils.image_io import load_linear_image
+
+        image_path = Path(image_path).resolve()
+        image = load_linear_image(image_path)
+        result = (self._initialize(image) if self.segment is None else self.provider.session.process(image))
+        self.provider.last_frame_result = result
+        if result['error'] or result['coefficients'] is None or result['info']['status'] == 'ambiguous':
+            raise ValueError(f'{key}: 纯弯曲 marker 跟踪失败：{result["error"]}')
+        if result['segment'] != self.segment:
+            raise ValueError(f'{key}: marker 跟踪中断后身份发生变化')
+        if not selected:
+            return None
+        systems = self.provider.sample_coefficients(result['coefficients'], self.specs)
+        frame = _frame_from_provider(
+            self.provider, systems, image, image_path, key, -1,
+            self.builder.anchor.reference_marker_sizes, result['coefficients'], 'final',
+        )
+        return dict(frame=frame, sample_kind='pure_bend', declared_contact='pure_bend',
+                    include_for_lut=False, **_observed_frame_colors(frame))
